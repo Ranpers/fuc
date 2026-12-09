@@ -275,6 +275,44 @@ impl Archive {
         self.file.verify(&local)?;
         Ok(local)
     }
+
+    pub fn stage_package(
+        &self,
+        directory: &Path,
+        name: &str,
+        version: &str,
+        arch: &str,
+        relationships: &[(&str, &str)],
+    ) -> Result<PathBuf> {
+        let file = self.stage(directory)?;
+        let control = capture(command("dpkg-deb").arg("--field").arg(&file))?;
+        let record = records(&control).next().ok_or("empty .deb control data")?;
+        for (key, expected) in [
+            ("Package", name),
+            ("Version", version),
+            ("Architecture", arch),
+        ] {
+            if field(&record, key)? != expected {
+                return Err(format!(
+                    "{key} of verified archive disagrees with the index for {name}:{arch}={version}"
+                )
+                .into());
+            }
+        }
+        for &(key, expected) in relationships {
+            let actual = record.get(key).copied().unwrap_or("");
+            if key == "Multi-Arch" && matches!(actual, "" | "no") && matches!(expected, "" | "no") {
+                continue;
+            }
+            if !actual.split_whitespace().eq(expected.split_whitespace()) {
+                return Err(format!(
+                    "{key} of verified archive disagrees with the index for {name}:{arch}={version}"
+                )
+                .into());
+            }
+        }
+        Ok(file)
+    }
 }
 
 fn copy_archive(source: File, expected: u64, destination: &Path) -> Result<()> {

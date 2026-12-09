@@ -69,6 +69,16 @@ sudo fuc apply repair.plan
 
 Repair works offline using the packages already on disk. It leaves held packages, packages selected for removal, and packages that need reinstallation for separate handling. It also sets aside packages blocked by missing dependencies or a `Breaks` relationship, so unrelated packages can still be configured. Applying a plan rechecks the dpkg state under the frontend lock, configures the listed packages, and checks the result. dpkg can process triggers during configuration. If problems remain afterward, the command reports them and exits with status `1`.
 
+If a dependency is missing, refresh the signed indexes and opt in to adding packages from the configured repositories.
+
+```sh
+fuc update
+fuc repair --with-deps --plan-out repair-with-deps.plan
+sudo fuc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/fuc" apply repair-with-deps.plan
+```
+
+This mode follows pin priorities and holds. It can add missing dependencies and records them as automatic installs. Any repair that needs to change the version of an existing package or remove it remains blocked. The saved plan lists the archives and their hashes alongside the configuration batches. Changes to the repository indexes, signing keys, pins, or package marks require a fresh plan.
+
 ### Inspect and remove packages
 
 Run `fuc why PACKAGE` to see which installed packages depend on it and which alternatives already satisfy those dependencies. Use `fuc orphans` to list automatically installed packages that are no longer required. Package names can be qualified as `name:arch` where needed.

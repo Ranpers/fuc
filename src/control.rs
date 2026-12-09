@@ -38,6 +38,7 @@ pub fn package_records(text: &str) -> impl Iterator<Item = Record<'_>> {
                     | "Pre-Depends"
                     | "Conflicts"
                     | "Breaks"
+                    | "Replaces"
                     | "Provides"
                     | "Multi-Arch"
                     | "Filename"

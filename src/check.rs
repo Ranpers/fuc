@@ -97,6 +97,10 @@ impl<'a> Package<'a> {
         self.version
     }
 
+    pub fn record(&self) -> &Record<'a> {
+        &self.record
+    }
+
     fn state_issue(&self) -> Option<String> {
         let mut issues = self.issues();
         if matches!(self.state, "unpacked" | "half-configured") && self.selection != "install" {
@@ -350,6 +354,10 @@ impl Report {
         self.package_states.is_empty()
             && self.dependencies.is_empty()
             && self.configuration_blockers.is_empty()
+    }
+
+    pub fn has_unmet_dependencies(&self) -> bool {
+        !self.dependencies.is_empty()
     }
 
     pub fn with_configuration_blockers(mut self, blockers: impl Iterator<Item = String>) -> Self {

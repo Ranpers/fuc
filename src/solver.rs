@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Result;
+use crate::check::Database;
 use crate::control::{Atom, Record, field, package_records, records, split_package, version_cmp};
 use crate::policy::{Policy, compare};
 use crate::repo::{Archive, IndexSource};
@@ -22,9 +23,18 @@ pub struct Package {
     pre_depends: String,
     conflicts: String,
     breaks: String,
+    replaces: String,
     provides: String,
     held: bool,
+    state: LocalState,
     slot: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalState {
+    Configured,
+    Pending,
+    Unavailable,
 }
 
 impl Package {
@@ -39,10 +49,12 @@ impl Package {
             pre_depends: value("Pre-Depends"),
             conflicts: value("Conflicts"),
             breaks: value("Breaks"),
+            replaces: value("Replaces"),
             provides: value("Provides"),
             held: record
                 .get("Status")
                 .is_some_and(|status| status.starts_with("hold ")),
+            state: LocalState::Configured,
             archive,
             priority,
             protected: record.get("Essential") == Some(&"yes")
@@ -56,6 +68,18 @@ impl Package {
 
     pub fn label(&self) -> String {
         format!("{}:{}={}", self.name, self.arch, self.version)
+    }
+
+    pub fn relationship_fields(&self) -> [(&'static str, &str); 7] {
+        [
+            ("Depends", &self.depends),
+            ("Pre-Depends", &self.pre_depends),
+            ("Breaks", &self.breaks),
+            ("Conflicts", &self.conflicts),
+            ("Replaces", &self.replaces),
+            ("Provides", &self.provides),
+            ("Multi-Arch", &self.multi_arch),
+        ]
     }
 }
 
@@ -79,6 +103,7 @@ struct Dependency {
 struct Rules {
     requires: Vec<Dependency>,
     excludes: HashSet<PackageId>,
+    replaces: HashSet<PackageId>,
 }
 
 pub struct Plan {
@@ -101,6 +126,7 @@ pub struct Solver {
     allowed: Vec<bool>,
     attempts: usize,
     system_keep: Option<HashSet<String>>,
+    repair_reserved: Option<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -109,6 +135,7 @@ struct Selection {
     reasons: Vec<Option<String>>,
     active: Vec<usize>,
     removed: Vec<PackageId>,
+    repair_targets: HashSet<PackageId>,
 }
 
 impl Selection {
@@ -124,6 +151,7 @@ impl Selection {
             reasons: vec![None; slots.len()],
             active,
             removed: Vec::new(),
+            repair_targets: HashSet::new(),
         }
     }
 
@@ -190,17 +218,7 @@ impl Solver {
 
     pub fn with_policy(native: &str, status: &str, policy: &Policy) -> Result<Self> {
         policy.prepare(status, None)?;
-        let mut solver = Self {
-            native: native.to_owned(),
-            slots: Vec::new(),
-            slot_ids: HashMap::new(),
-            packages: Vec::new(),
-            providers: HashMap::new(),
-            rules: HashMap::new(),
-            allowed: Vec::new(),
-            attempts: 0,
-            system_keep: None,
-        };
+        let mut solver = Self::empty(native);
         for record in records(status) {
             let state: Vec<_> = field(&record, "Status")?.split_whitespace().collect();
             match state.as_slice() {
@@ -219,6 +237,64 @@ impl Solver {
                 }
             }
         }
+        Ok(solver)
+    }
+
+    fn empty(native: &str) -> Self {
+        Self {
+            native: native.to_owned(),
+            slots: Vec::new(),
+            slot_ids: HashMap::new(),
+            packages: Vec::new(),
+            providers: HashMap::new(),
+            rules: HashMap::new(),
+            allowed: Vec::new(),
+            attempts: 0,
+            system_keep: None,
+            repair_reserved: None,
+        }
+    }
+
+    pub fn for_repair(
+        native: &str,
+        status: &str,
+        policy: &Policy,
+        database: &Database<'_>,
+        blockers: &[Vec<String>],
+    ) -> Result<Self> {
+        policy.prepare(status, None)?;
+        let mut solver = Self::empty(native);
+        let mut reserved = HashSet::new();
+        // A hold remains effective even when the package has never been installed.
+        for record in records(status) {
+            if record
+                .get("Status")
+                .is_some_and(|state| state.starts_with("hold "))
+            {
+                reserved.insert(field(&record, "Package")?.to_owned());
+            }
+        }
+        for (local, blocked) in database.packages.iter().zip(blockers) {
+            let record = local.record();
+            reserved.insert(field(record, "Package")?.to_owned());
+            if !record
+                .get("Architecture")
+                .is_some_and(|value| !value.is_empty())
+                || local.version().is_none()
+            {
+                continue;
+            }
+            let mut package = Package::read(record, None, policy.priority(record, None, native)?)?;
+            package.state = if local.configured() {
+                LocalState::Configured
+            } else if local.pending_configuration() && blocked.is_empty() {
+                LocalState::Pending
+            } else {
+                LocalState::Unavailable
+            };
+            solver.add(package)?;
+        }
+        solver.repair_reserved = Some(reserved);
         Ok(solver)
     }
 
@@ -356,10 +432,13 @@ impl Solver {
             .iter()
             .map(|candidate| {
                 if candidate.archive.is_none() {
-                    return true;
+                    return candidate.state != LocalState::Unavailable;
                 }
                 if candidate.priority <= 0 || foreign.contains(candidate.name.as_str()) {
                     return false;
+                }
+                if let Some(reserved) = &self.repair_reserved {
+                    return !reserved.contains(&candidate.name);
                 }
                 self.slots[candidate.slot].installed.is_none_or(|id| {
                     let installed = &self.packages[id];
@@ -417,6 +496,12 @@ impl Solver {
         result.sort_by(|&left, &right| {
             let a = &self.packages[left];
             let b = &self.packages[right];
+            if self.repair_reserved.is_some() && !negative {
+                let local_first = a.archive.is_some().cmp(&b.archive.is_some());
+                if !local_first.is_eq() {
+                    return local_first;
+                }
+            }
             compare(b.priority, &b.version, a.priority, &a.version).then(left.cmp(&right))
         });
         result.dedup();
@@ -459,7 +544,26 @@ impl Solver {
                 }
             }
         }
-        Ok(Rules { requires, excludes })
+        let mut replaces = HashSet::new();
+        if self.repair_reserved.is_some() && package.archive.is_some() {
+            for expression in package
+                .replaces
+                .split(',')
+                .map(str::trim)
+                .filter(|expression| !expression.is_empty())
+            {
+                replaces.extend(
+                    self.matching(&Atom::parse(expression)?, arch, true)
+                        .into_iter()
+                        .filter(|&other| self.packages[other].name != package.name),
+                );
+            }
+        }
+        Ok(Rules {
+            requires,
+            excludes,
+            replaces,
+        })
     }
 
     fn ensure_rules(&mut self, id: PackageId) -> Result<()> {
@@ -506,8 +610,14 @@ impl Solver {
             if let Some(other) = rules
                 .excludes
                 .iter()
+                .chain(&rules.replaces)
                 .copied()
-                .filter(|&other| self.picked(selection, other))
+                .filter(|&other| {
+                    self.picked(selection, other)
+                        && (self.repair_reserved.is_none()
+                            || self.packages[id].archive.is_some()
+                            || self.packages[other].archive.is_some())
+                })
                 .min()
             {
                 let other_slot = self.packages[other].slot;
@@ -534,6 +644,13 @@ impl Solver {
                         .filter(|&candidate| self.removable(selection, candidate))
                         .collect(),
                 }));
+            }
+            if self.repair_reserved.is_some()
+                && self.packages[id].archive.is_none()
+                && self.packages[id].state == LocalState::Configured
+                && !selection.repair_targets.contains(&id)
+            {
+                continue;
             }
             for group in &rules.requires {
                 if group
@@ -979,6 +1096,89 @@ impl Solver {
         }
     }
 
+    pub fn repair(&mut self) -> Result<(Plan, Vec<String>)> {
+        self.prepare();
+        let mut selection = Selection::new(&self.slots);
+        selection.active.retain(|&slot| {
+            if selection.selected[slot]
+                .is_some_and(|id| self.packages[id].state == LocalState::Configured)
+            {
+                true
+            } else {
+                selection.selected[slot] = None;
+                false
+            }
+        });
+
+        let mut roots = Vec::new();
+        for id in 0..self.packages.len() {
+            if self.packages[id].archive.is_some()
+                || self.packages[id].state == LocalState::Unavailable
+            {
+                continue;
+            }
+            if self.needs_repair(&selection, id)? {
+                roots.push(id);
+            }
+        }
+        // Try all roots together so their version constraints can guide one search.
+        // Fall back to independent progress when some roots cannot be repaired.
+        let mut trial = selection.clone();
+        for &id in &roots {
+            self.activate_repair_root(&mut trial, id);
+        }
+        self.attempts = 0;
+        if let Outcome::Planned(schedule) = self.satisfy(&mut trial, 0)? {
+            return Ok((self.plan(&trial, Vec::new(), schedule), Vec::new()));
+        }
+
+        let mut schedule = Schedule::default();
+        let mut blocked = Vec::new();
+        for id in roots {
+            if !self.needs_repair(&selection, id)? {
+                continue;
+            }
+            let mut trial = selection.clone();
+            self.activate_repair_root(&mut trial, id);
+            self.attempts = 0;
+            match self.satisfy(&mut trial, 0)? {
+                Outcome::Planned(stages) => {
+                    selection = trial;
+                    schedule = stages;
+                }
+                Outcome::Blocked(reason) | Outcome::Limited(reason) => blocked.push((id, reason)),
+            }
+        }
+        let mut diagnostics = Vec::new();
+        for (id, reason) in blocked {
+            if self.needs_repair(&selection, id)? {
+                diagnostics.push(format!("{}: {reason}", self.packages[id].label()));
+            }
+        }
+        Ok((self.plan(&selection, Vec::new(), schedule), diagnostics))
+    }
+
+    fn activate_repair_root(&self, selection: &mut Selection, id: PackageId) {
+        if self.packages[id].state == LocalState::Pending {
+            selection.choose(self.packages[id].slot, id, "resume configuration");
+        } else {
+            selection.repair_targets.insert(id);
+        }
+    }
+
+    fn needs_repair(&mut self, selection: &Selection, id: PackageId) -> Result<bool> {
+        if self.packages[id].state == LocalState::Pending {
+            return Ok(!self.picked(selection, id));
+        }
+        self.ensure_rules(id)?;
+        Ok(self.rules[&id].requires.iter().any(|group| {
+            !group
+                .providers
+                .iter()
+                .any(|&provider| self.picked(selection, provider))
+        }))
+    }
+
     fn schedule(&mut self, selection: &Selection) -> Result<Schedule> {
         let installed: Vec<_> = self
             .slots
@@ -992,7 +1192,10 @@ impl Solver {
             .active
             .iter()
             .filter_map(|&slot| {
-                selection.selected[slot].filter(|&id| Some(id) != self.slots[slot].installed)
+                selection.selected[slot].filter(|&id| {
+                    Some(id) != self.slots[slot].installed
+                        || self.packages[id].state == LocalState::Pending
+                })
             })
             .collect();
         let real_changes = changes.len();
@@ -1041,8 +1244,20 @@ impl Solver {
                     continue;
                 }
                 if rules.excludes.contains(&previous)
+                    || rules.replaces.contains(&previous)
                     || self.rules[&previous].excludes.contains(&id)
                 {
+                    if self.repair_reserved.is_some() {
+                        if self.packages[id].archive.is_some() {
+                            return Err(format!(
+                                "{} conflicts with, breaks, or replaces existing package {}",
+                                self.packages[id].label(),
+                                self.packages[previous].label()
+                            )
+                            .into());
+                        }
+                        continue;
+                    }
                     let replacement = selection.selected[slot].unwrap_or(REMOVAL_BATCH);
                     let dependency = *positions
                         .get(&replacement)
@@ -1274,6 +1489,79 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    fn repair_solver(status: &str, index: &str) -> Result<Solver> {
+        let policy = Policy::default();
+        let database = Database::read(status, "amd64")?;
+        let blockers = database.configuration_breaks()?;
+        let mut solver = Solver::for_repair("amd64", status, &policy, &database, &blockers)?;
+        solver.add_index(index, "trixie", MIRROR)?;
+        Ok(solver)
+    }
+
+    #[test]
+    fn repair_schedules_new_predependencies_and_cycles_with_unpacked_packages() -> Result<()> {
+        let status = installed("aa-client", "Pre-Depends: aa-bootstrap\nDepends: aa-lib")
+            .replace("ok installed", "ok unpacked");
+        let index =
+            available("aa-bootstrap", "1", "") + &available("aa-lib", "1", "Depends: aa-client");
+        let mut solver = repair_solver(&status, &index)?;
+        let (plan, blocked) = solver.repair()?;
+        let mut stages = names(&solver, &plan);
+        stages[1].sort();
+        assert_eq!(
+            stages,
+            [
+                vec!["aa-bootstrap:amd64=1"],
+                vec!["aa-client:amd64=1", "aa-lib:amd64=1"]
+            ]
+        );
+        assert!(blocked.is_empty());
+        assert!(plan.removals.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repair_chooses_a_missing_alternative_without_upgrading_or_replacing_existing_packages()
+    -> Result<()> {
+        let status = installed(
+            "aa-client",
+            "Depends: aa-present (>= 2) | aa-held | aa-unsafe | aa-safe",
+        )
+        .replace("ok installed", "ok unpacked")
+            + &installed("aa-present", "")
+            + "Package: aa-held\nStatus: hold ok not-installed\n\n";
+        let index = available("aa-present", "2", "")
+            + &available("aa-held", "1", "")
+            + &available("aa-unsafe", "1", "Replaces: aa-present")
+            + &available("aa-safe", "1", "");
+        let mut solver = repair_solver(&status, &index)?;
+        let (plan, blocked) = solver.repair()?;
+        let archives: Vec<_> = plan
+            .stages
+            .iter()
+            .flatten()
+            .filter_map(|&id| {
+                let package = &solver.packages[id];
+                package.archive.as_ref().map(|_| package.name.as_str())
+            })
+            .collect();
+        assert_eq!(archives, ["aa-safe"]);
+        assert!(blocked.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repairs_compatible_roots_together_with_an_alternate_version() -> Result<()> {
+        let status = installed("aa-one", "Depends: aa-lib (>= 1)")
+            + &installed("aa-two", "Depends: aa-lib (<< 2)");
+        let index = available("aa-lib", "2", "") + &available("aa-lib", "1", "");
+        let mut solver = repair_solver(&status, &index)?;
+        let (plan, blocked) = solver.repair()?;
+        assert_eq!(names(&solver, &plan), [vec!["aa-lib:amd64=1"]]);
+        assert!(blocked.is_empty());
+        Ok(())
     }
 
     #[test]

@@ -1,13 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use crate::check::{self, Database, Report};
+use crate::config::Sources;
+use crate::install::index_catalog;
+use crate::marks::Marks;
 use crate::plan_file::{self, Action, Journal, Operation, PlanFile};
+use crate::policy::Policy;
+use crate::solver::{Package, Solver};
 use crate::system::dpkg;
 use crate::transaction::FrontendLock;
-use crate::{Result, capture, run as run_command, sha256_bytes};
+use crate::{Result, Scratch, capture, repo, run as run_command, sha256_bytes};
+
+const REPOSITORY_MODE: &str = "mode\twith-deps";
 
 struct RequiredProviders {
     pre: bool,
@@ -106,29 +113,92 @@ fn configuration_order(database: &Database<'_>, blockers: &[Vec<String>]) -> Vec
 struct Target {
     key: String,
     label: String,
+    download: Option<Package>,
+}
+
+struct Repository<'a> {
+    cache: &'a Path,
+    root: &'a Path,
+}
+
+struct RepositoryBinding {
+    indexes: String,
+    configuration: String,
+    automatic: String,
+}
+
+impl RepositoryBinding {
+    fn saved(file: &PlanFile) -> Result<Option<Self>> {
+        let mut fields = file.fields().skip(3).peekable();
+        if !uses_repository(file)
+            || !fields
+                .peek()
+                .is_some_and(|line| line.starts_with("indexes-sha256\t"))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            indexes: plan_file::digest(plan_file::header(&mut fields, "indexes-sha256")?)?,
+            configuration: plan_file::digest(plan_file::header(
+                &mut fields,
+                "configuration-sha256",
+            )?)?,
+            automatic: plan_file::digest(plan_file::header(&mut fields, "automatic-sha256")?)?,
+        }))
+    }
+
+    fn configuration(native: &str, policy: &Policy) -> Result<String> {
+        let trust = Sources::load(native)?.trust()?;
+        sha256_bytes(format!("{trust}\n{}", policy.digest().unwrap_or("")).as_bytes())
+    }
+
+    fn automatic(root: &Path, native: &str, status: &str) -> Result<String> {
+        sha256_bytes(
+            Marks::read(root, native, status)?
+                .canonical(native)
+                .as_bytes(),
+        )
+    }
+
+    fn check(&self, repository: &Repository<'_>, native: &str, status: &str) -> Result<()> {
+        if self.indexes != repo::bundle_digest(repository.cache)?
+            || self.configuration != Self::configuration(native, &Policy::load()?)?
+            || self.automatic != Self::automatic(repository.root, native, status)?
+        {
+            return Err("stale repair plan: repository indexes, pin policy, keys or package marks changed; save a new plan".into());
+        }
+        Ok(())
+    }
 }
 
 struct RepairPlan {
     batches: Vec<Vec<Target>>,
     unresolved: Report,
     versions: BTreeMap<String, String>,
+    diagnostics: Vec<String>,
+    native: String,
+    status_digest: String,
+    repository: Option<RepositoryBinding>,
     document: String,
 }
 
 impl RepairPlan {
-    fn read(root: &Path, saved: Option<&PlanFile>) -> Result<Self> {
+    fn read(
+        root: &Path,
+        saved: Option<&PlanFile>,
+        repository: Option<&Repository<'_>>,
+    ) -> Result<Self> {
         let (status, native) = check::read_status(root)?;
-        Self::prepare(&status, &native, saved)
+        Self::prepare(&status, &native, saved, repository)
     }
 
-    fn prepare(status: &str, native: &str, saved: Option<&PlanFile>) -> Result<Self> {
-        let mut records: Vec<_> = status
-            .split("\n\n")
-            .map(str::trim)
-            .filter(|record| !record.is_empty())
-            .collect();
-        records.sort_unstable();
-        let digest = sha256_bytes(records.join("\n\n").as_bytes())?;
+    fn prepare(
+        status: &str,
+        native: &str,
+        saved: Option<&PlanFile>,
+        repository: Option<&Repository<'_>>,
+    ) -> Result<Self> {
+        let digest = status_digest(status)?;
         if let Some(saved) = saved {
             let mut fields = saved.fields();
             if plan_file::header(&mut fields, "architecture")? != native
@@ -138,37 +208,101 @@ impl RepairPlan {
                     "stale repair plan: architecture or dpkg state changed; save a new plan".into(),
                 );
             }
+            if let Some(binding) = RepositoryBinding::saved(saved)? {
+                binding.check(
+                    repository.ok_or("repair plan requires a repository cache")?,
+                    native,
+                    status,
+                )?;
+            }
         }
 
         let database = Database::read(status, native)?;
         let blockers = database.configuration_breaks()?;
         let order = configuration_order(&database, &blockers);
-        let mut scheduled = vec![false; database.packages.len()];
+        let mut batches: Vec<Vec<_>> = order
+            .into_iter()
+            .map(|ids| {
+                ids.into_iter()
+                    .map(|id| {
+                        let package = &database.packages[id];
+                        Target {
+                            key: package.key(),
+                            label: package.label(),
+                            download: None,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut unresolved = projected_report(status, native, &batches)?;
+        let mut binding = None;
+        let mut diagnostics = Vec::new();
+        if let Some(repository) = repository
+            && unresolved.has_unmet_dependencies()
+        {
+            let policy = Policy::load()?;
+            let configuration = RepositoryBinding::configuration(native, &policy)?;
+            let automatic = RepositoryBinding::automatic(repository.root, native, status)?;
+            let mut solver = Solver::for_repair(native, status, &policy, &database, &blockers)?;
+            let work = Scratch::new(&std::env::temp_dir())?;
+            let indexes =
+                index_catalog(repository.cache, &work.path, native, &mut solver, &policy)?;
+            let (plan, reasons) = solver.repair()?;
+            diagnostics = reasons;
+            batches = repository_batches(solver, plan.stages);
+            unresolved = projected_report(status, native, &batches)?;
+            binding = Some(RepositoryBinding {
+                indexes,
+                configuration,
+                automatic,
+            });
+        }
+
         let mut document = String::new();
         writeln!(document, "{}", Operation::Repair.format())?;
         writeln!(document, "architecture\t{native}\nstatus-sha256\t{digest}")?;
-        let mut batches = Vec::new();
-        for (step, ids) in order.iter().enumerate() {
+        if repository.is_some() {
+            writeln!(document, "{REPOSITORY_MODE}")?;
+        }
+        if let Some(binding) = &binding {
+            writeln!(
+                document,
+                "indexes-sha256\t{}\nconfiguration-sha256\t{}\nautomatic-sha256\t{}",
+                binding.indexes, binding.configuration, binding.automatic
+            )?;
+        }
+        for (step, batch) in batches.iter().enumerate() {
             writeln!(document, "batch\t{}", step + 1)?;
-            let mut targets = Vec::new();
-            for &id in ids {
-                let package = &database.packages[id];
-                let key = package.key();
-                let label = package.label();
-                writeln!(document, "configure\t{key}\t{label}")?;
-                scheduled[id] = true;
-                targets.push(Target { key, label });
+            for target in batch {
+                if let Some(package) = &target.download {
+                    let archive = package
+                        .archive
+                        .as_ref()
+                        .ok_or("repair package lacks an archive")?;
+                    writeln!(
+                        document,
+                        "unpack\t{}\t{}\t{}\t{}",
+                        target.key,
+                        target.label,
+                        archive.sha256(),
+                        archive.url()
+                    )?;
+                }
             }
-            batches.push(targets);
+            for target in batch {
+                writeln!(document, "configure\t{}\t{}", target.key, target.label)?;
+            }
         }
 
-        let unresolved = Report::project(&database, |id| scheduled[id])
-            .with_configuration_blockers(blockers.into_iter().flatten());
         if !unresolved.healthy() {
             let mut details = Vec::new();
             unresolved.write(&mut details)?;
             writeln!(document, "unresolved")?;
             document.push_str(&String::from_utf8(details)?);
+        }
+        for reason in &diagnostics {
+            writeln!(document, "blocked\t{reason}")?;
         }
         plan_file::check_size(&document)?;
         if let Some(saved) = saved {
@@ -179,16 +313,30 @@ impl RepairPlan {
             batches,
             unresolved,
             versions: versions(&database),
+            diagnostics,
+            native: native.to_owned(),
+            status_digest: digest,
+            repository: binding,
             document,
         })
     }
 
     fn print(&self) -> Result<()> {
         for (step, batch) in self.batches.iter().enumerate() {
-            println!("Configuration batch {}", step + 1);
+            if self.repository.is_some() {
+                println!("Repair batch {}", step + 1);
+            } else {
+                println!("Configuration batch {}", step + 1);
+            }
+            for package in batch.iter().filter(|target| target.download.is_some()) {
+                println!("  Unpack {}", package.label);
+            }
             for package in batch {
                 println!("  Configure {}", package.label);
             }
+        }
+        for reason in &self.diagnostics {
+            println!("  Blocked {reason}");
         }
         if self.batches.is_empty() || !self.unresolved.healthy() {
             if !self.batches.is_empty() {
@@ -199,7 +347,7 @@ impl RepairPlan {
         Ok(())
     }
 
-    fn execute(&self, root: &Path) -> Result<()> {
+    fn execute(&self, root: &Path, repository: Option<&Repository<'_>>) -> Result<()> {
         if self.batches.is_empty() {
             return if self.unresolved.healthy() {
                 Ok(())
@@ -211,9 +359,32 @@ impl RepairPlan {
             };
         }
 
+        let work = self
+            .batches
+            .iter()
+            .flatten()
+            .any(|target| target.download.is_some())
+            .then(|| Scratch::new(&std::env::temp_dir()))
+            .transpose()?;
+        let staged = self.stage_downloads(work.as_ref().map(|work| work.path.as_path()))?;
+        let _lock = FrontendLock::acquire(root)?;
+        let (status, native) = check::read_status(root)?;
+        if native != self.native || status_digest(&status)? != self.status_digest {
+            return Err(
+                "stale repair plan: architecture or dpkg state changed; save a new plan".into(),
+            );
+        }
+        if let Some(binding) = &self.repository {
+            binding.check(
+                repository.ok_or("repair plan requires a repository cache")?,
+                &native,
+                &status,
+            )?;
+        }
+
         let mut journal = Journal::open(root, Operation::Repair, &self.document)?;
         println!("Transaction journal: {}", journal.path.display());
-        match self.configure(root, &mut journal) {
+        match self.configure(root, &staged, &mut journal) {
             Err(error) => journal.finish(Err(error)),
             Ok(report) => {
                 journal.event(if report.healthy() {
@@ -235,9 +406,56 @@ impl RepairPlan {
         }
     }
 
-    fn configure(&self, root: &Path, journal: &mut Journal) -> Result<Report> {
+    fn stage_downloads(&self, work: Option<&Path>) -> Result<Vec<Vec<PathBuf>>> {
+        let mut staged = Vec::new();
         for (step, batch) in self.batches.iter().enumerate() {
+            let mut files = Vec::new();
+            for (index, target) in batch.iter().enumerate() {
+                let Some(package) = &target.download else {
+                    continue;
+                };
+                let archive = package
+                    .archive
+                    .as_ref()
+                    .ok_or("repair package lacks an archive")?;
+                let dir = work
+                    .ok_or("missing repair staging directory")?
+                    .join(format!("{step}-{index}"));
+                fs::create_dir(&dir)?;
+                let file = archive.stage_package(
+                    &dir,
+                    &package.name,
+                    &package.version,
+                    &package.arch,
+                    &package.relationship_fields(),
+                )?;
+                println!("Verified {} [{}]", target.label, archive.suite);
+                files.push(file);
+            }
+            staged.push(files);
+        }
+        Ok(staged)
+    }
+
+    fn configure(
+        &self,
+        root: &Path,
+        staged: &[Vec<PathBuf>],
+        journal: &mut Journal,
+    ) -> Result<Report> {
+        let mut expected_versions = self.versions.clone();
+        for (step, (batch, archives)) in self.batches.iter().zip(staged).enumerate() {
             let number = step + 1;
+            if !archives.is_empty() {
+                unpack(
+                    root,
+                    number,
+                    batch,
+                    archives,
+                    &mut expected_versions,
+                    journal,
+                )?;
+            }
             let packages: Vec<_> = batch.iter().map(|target| &target.key).collect();
             let configure = |preview| {
                 let mut command = dpkg(root);
@@ -264,7 +482,7 @@ impl RepairPlan {
 
             let (status, native) = check::read_status(root)?;
             let database = Database::read(&status, &native)?;
-            if versions(&database) != self.versions {
+            if versions(&database) != expected_versions {
                 return Err(
                     "package versions changed during repair. Run fuc check before retrying.".into(),
                 );
@@ -291,6 +509,143 @@ impl RepairPlan {
     }
 }
 
+fn unpack(
+    root: &Path,
+    number: usize,
+    batch: &[Target],
+    archives: &[PathBuf],
+    expected: &mut BTreeMap<String, String>,
+    journal: &mut Journal,
+) -> Result<()> {
+    let command = |preview| {
+        let mut command = dpkg(root);
+        command.env("DPKG_FRONTEND_LOCKED", "1").args([
+            "--refuse-downgrade",
+            "--refuse-depends",
+            "--refuse-depends-version",
+            "--refuse-breaks",
+            "--refuse-conflicts",
+            "--refuse-overwrite",
+            "--no-triggers",
+        ]);
+        if preview {
+            command.args(["--no-act", "--log=/dev/null"]);
+        }
+        command.args(["--unpack", "--"]).args(archives);
+        command
+    };
+    capture(&mut command(true))
+        .map_err(|error| format!("dpkg rejected unpack in repair batch {number}: {error}"))?;
+    journal.event(&format!("unpack\t{number}\tstarted"))?;
+    let result = run_command(&mut command(false)).map_err(|error| {
+        format!(
+            "dpkg stopped unpacking repair batch {number}: {error}. Run fuc check before retrying."
+        )
+    });
+    // Persist automatic marks for archives dpkg actually unpacked, including after a partial failure.
+    let reconcile: Result<()> = (|| {
+        let (status, native) = check::read_status(root)?;
+        let actual = versions(&Database::read(&status, &native)?);
+        let mut marks = Marks::read(root, &native, &status)?;
+        let mut changed = false;
+        for target in batch {
+            let Some(package) = &target.download else {
+                continue;
+            };
+            if actual.get(&target.key) == Some(&package.version) {
+                marks.set(&package.name, &package.arch, &native, true);
+                changed = true;
+            }
+            if result.is_ok() {
+                expected.insert(target.key.clone(), package.version.clone());
+            }
+        }
+        if changed {
+            marks.write(root)?;
+            journal.event(&format!("package-marks\t{number}\tcompleted"))?;
+        }
+        if result.is_ok() && actual != *expected {
+            return Err("package versions after unpack differ from the repair plan. Run fuc check before retrying.".into());
+        }
+        Ok(())
+    })();
+    match (result, reconcile) {
+        (Ok(()), Ok(())) => journal.event(&format!("unpack\t{number}\tcompleted")),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(error.into()),
+        (Err(error), Err(marks)) => {
+            Err(format!("{error} Could not reconcile package marks: {marks}").into())
+        }
+    }
+}
+
+fn status_digest(status: &str) -> Result<String> {
+    let mut records: Vec<_> = status
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|record| !record.is_empty())
+        .collect();
+    records.sort_unstable();
+    sha256_bytes(records.join("\n\n").as_bytes())
+}
+
+fn repository_batches(solver: Solver, order: Vec<Vec<usize>>) -> Vec<Vec<Target>> {
+    let mut packages: Vec<_> = solver.packages.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|ids| {
+            ids.into_iter()
+                .map(|id| {
+                    let package = packages[id]
+                        .take()
+                        .expect("each package has one repair batch");
+                    let key = if package.arch == "all" {
+                        package.name.clone()
+                    } else {
+                        format!("{}:{}", package.name, package.arch)
+                    };
+                    Target {
+                        key,
+                        label: package.label(),
+                        download: package.archive.is_some().then_some(package),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn projected_report(status: &str, native: &str, batches: &[Vec<Target>]) -> Result<Report> {
+    let scheduled: HashSet<_> = batches
+        .iter()
+        .flatten()
+        .map(|target| target.key.as_str())
+        .collect();
+    let mut projected = status.to_owned();
+    for package in batches
+        .iter()
+        .flatten()
+        .filter_map(|target| target.download.as_ref())
+    {
+        write!(
+            projected,
+            "\n\nPackage: {}\nVersion: {}\nArchitecture: {}\nStatus: install ok installed\n",
+            package.name, package.version, package.arch
+        )?;
+        for (field, value) in package.relationship_fields() {
+            if !value.is_empty() {
+                writeln!(projected, "{field}: {value}")?;
+            }
+        }
+    }
+    let database = Database::read(&projected, native)?;
+    let blockers = database.configuration_breaks()?;
+    Ok(Report::project(&database, |id| {
+        scheduled.contains(database.packages[id].key().as_str())
+    })
+    .with_configuration_blockers(blockers.into_iter().flatten()))
+}
+
 fn versions(database: &Database<'_>) -> BTreeMap<String, String> {
     database
         .packages
@@ -299,13 +654,9 @@ fn versions(database: &Database<'_>) -> BTreeMap<String, String> {
         .collect()
 }
 
-pub fn run(action: Action<'_>, root: &Path) -> Result<()> {
-    let _lock = if matches!(action, Action::Apply) {
-        Some(FrontendLock::acquire(root)?)
-    } else {
-        None
-    };
-    let plan = RepairPlan::read(root, None)?;
+pub fn run(action: Action<'_>, root: &Path, cache: Option<&Path>) -> Result<()> {
+    let repository = cache.map(|cache| Repository { cache, root });
+    let plan = RepairPlan::read(root, None, repository.as_ref())?;
     plan.print()?;
     match action {
         Action::Preview => Ok(()),
@@ -314,15 +665,19 @@ pub fn run(action: Action<'_>, root: &Path) -> Result<()> {
             println!("Saved repair plan: {}", path.display());
             Ok(())
         }
-        Action::Apply => plan.execute(root),
+        Action::Apply => plan.execute(root, repository.as_ref()),
     }
 }
 
-pub fn apply(file: &PlanFile, root: &Path) -> Result<()> {
-    let _lock = FrontendLock::acquire(root)?;
-    let plan = RepairPlan::read(root, Some(file))?;
+pub fn uses_repository(file: &PlanFile) -> bool {
+    file.fields().nth(2) == Some(REPOSITORY_MODE)
+}
+
+pub fn apply(file: &PlanFile, root: &Path, cache: Option<&Path>) -> Result<()> {
+    let repository = cache.map(|cache| Repository { cache, root });
+    let plan = RepairPlan::read(root, Some(file), repository.as_ref())?;
     plan.print()?;
-    plan.execute(root)
+    plan.execute(root, repository.as_ref())
 }
 
 #[cfg(test)]
@@ -368,7 +723,7 @@ mod tests {
                 "1",
                 "Pre-Depends: aa-cycle",
             );
-        let plan = RepairPlan::prepare(&data, "amd64", None)?;
+        let plan = RepairPlan::prepare(&data, "amd64", None, None)?;
         let batches: Vec<Vec<_>> = plan
             .batches
             .iter()
@@ -409,14 +764,14 @@ mod tests {
             "1",
             "Depends: aa-library",
         );
-        let plan = RepairPlan::prepare(&format!("{first}{second}"), "amd64", None)?;
+        let plan = RepairPlan::prepare(&format!("{first}{second}"), "amd64", None, None)?;
         let path = scratch.path.join("repair.plan");
         plan_file::save(&path, &plan.document)?;
         let file = PlanFile::read(&path)?;
         assert!(file.operation == Operation::Repair);
-        RepairPlan::prepare(&format!("{second}{first}"), "amd64", Some(&file))?;
+        RepairPlan::prepare(&format!("{second}{first}"), "amd64", Some(&file), None)?;
         let changed = second.replace("ok unpacked", "ok half-configured");
-        let stale = RepairPlan::prepare(&format!("{first}{changed}"), "amd64", Some(&file))
+        let stale = RepairPlan::prepare(&format!("{first}{changed}"), "amd64", Some(&file), None)
             .err()
             .unwrap();
         assert!(stale.to_string().contains("stale repair plan"));
@@ -430,7 +785,8 @@ mod tests {
         )?;
         let modified = PlanFile::read(&modified)?;
         assert!(
-            RepairPlan::prepare(&format!("{first}{second}"), "amd64", Some(&modified)).is_err()
+            RepairPlan::prepare(&format!("{first}{second}"), "amd64", Some(&modified), None)
+                .is_err()
         );
         Ok(())
     }
@@ -451,7 +807,7 @@ mod tests {
             )
             + &package("aa-fixed", "install ok unpacked", "2", "")
             + &package("aa-independent", "install ok unpacked", "1", "");
-        let plan = RepairPlan::prepare(&data, "amd64", None)?;
+        let plan = RepairPlan::prepare(&data, "amd64", None, None)?;
         let targets: Vec<_> = plan
             .batches
             .iter()

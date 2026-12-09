@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::config::Sources;
-use crate::control::{field, records, version_cmp};
+use crate::control::{records, version_cmp};
 use crate::install_plan::{self, Binding, Request, SavedPlan};
 use crate::marks::Marks;
 use crate::plan_file::{self, Action, Journal, Operation, PlanFile};
@@ -36,22 +36,13 @@ fn stage_archives(solver: &Solver, plan: &Plan, work: &Path) -> Result<HashMap<u
             .archive
             .as_ref()
             .ok_or("planned package lacks a download archive")?;
-        let file = archive.stage(&directory)?;
-        let control = capture(command("dpkg-deb").arg("--field").arg(&file))?;
-        let control = records(&control).next().ok_or("empty .deb control data")?;
-        for (name, expected) in [
-            ("Package", &package.name),
-            ("Version", &package.version),
-            ("Architecture", &package.arch),
-        ] {
-            if field(&control, name)? != expected {
-                return Err(format!(
-                    "{name} of verified archive disagrees with the index for {}",
-                    package.label()
-                )
-                .into());
-            }
-        }
+        let file = archive.stage_package(
+            &directory,
+            &package.name,
+            &package.version,
+            &package.arch,
+            &[],
+        )?;
         println!("Verified {} [{}]", package.label(), archive.suite);
         files.insert(id, file);
     }
@@ -406,7 +397,7 @@ impl Installation {
     }
 }
 
-fn index_catalog(
+pub fn index_catalog(
     cache: &Path,
     work: &Path,
     native: &str,

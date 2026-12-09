@@ -36,8 +36,20 @@ impl Marks {
             }
             Err(error) => return Err(error.into()),
         };
-        let installed = status_versions(status, native)?;
-        marks.automatic.retain(|key| installed.contains_key(key));
+        // An interrupted unpack or configuration must not lose an automatic mark.
+        let present: BTreeSet<_> = records(status)
+            .filter_map(|record| {
+                let state = record.get("Status")?.split_whitespace().nth(2)?;
+                if matches!(state, "not-installed" | "config-files") {
+                    return None;
+                }
+                Some((
+                    (*record.get("Package")?).to_owned(),
+                    effective_arch(record.get("Architecture")?, native).to_owned(),
+                ))
+            })
+            .collect();
+        marks.automatic.retain(|key| present.contains(key));
         Ok(marks)
     }
 
@@ -180,7 +192,12 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
     let installed = status_versions(&status, &native)?;
     match mode {
         "showauto" => {
-            for name in marks.canonical(&native).lines() {
+            let names: BTreeSet<_> = installed
+                .keys()
+                .filter(|key| marks.automatic.contains(*key))
+                .map(|(name, arch)| display_name(name, arch, &native))
+                .collect();
+            for name in names {
                 println!("{name}");
             }
         }
@@ -298,6 +315,26 @@ mod tests {
         assert_eq!(
             Marks::read(root, "amd64", status)?.canonical("amd64"),
             "aa-foreign:i386"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retains_automatic_marks_during_unfinished_configuration() -> Result<()> {
+        let work = Scratch::new(&std::env::temp_dir())?;
+        let mut marks = Marks::default();
+        marks.set("aa-repair", "all", "amd64", true);
+        marks.set("aa-removed", "amd64", "amd64", true);
+        marks.write(&work.path)?;
+
+        let status = "Package: aa-repair\nArchitecture: all\nStatus: install ok half-configured\nVersion: 1\n\nPackage: aa-removed\nArchitecture: amd64\nStatus: deinstall ok config-files\nVersion: 1\n";
+        let marks = Marks::read(&work.path, "amd64", status)?;
+        assert_eq!(marks.canonical("amd64"), "aa-repair");
+        marks.write(&work.path)?;
+        let configured = status.replace("ok half-configured", "ok installed");
+        assert_eq!(
+            Marks::read(&work.path, "amd64", &configured)?.canonical("amd64"),
+            "aa-repair"
         );
         Ok(())
     }
