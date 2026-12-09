@@ -64,10 +64,12 @@ Usage: fuc [--cache DIR] COMMAND
                                  Resume configuration of unpacked packages
   why PACKAGE                    Show installed reverse dependencies
   orphans                        List automatically installed packages that are no longer required
-  remove PACKAGE [--plan-out FILE | --apply]
+  remove PACKAGE [--purge] [--plan-out FILE | --apply]
                                  Preview, save, or apply a removal
-  remove PACKAGE --with-new-orphans
+  remove PACKAGE [--purge] --with-new-orphans
                                  Include newly orphaned packages in the plan
+  autoremove [--purge] [--plan-out FILE | --apply]
+                                 Remove all packages that are no longer required
 
 Packages listed in /etc/fuc/keep are protected from removal.
 Repository and pin configuration is read from /etc/fuc.
@@ -279,7 +281,10 @@ fn dispatch() -> Result<()> {
                 | Operation::LocalInstall
                 | Operation::Upgrade
                 | Operation::FullUpgrade => install::apply(&cache()?, &file)?,
-                Operation::Remove => remove::apply(&file, root)?,
+                Operation::Remove
+                | Operation::Purge
+                | Operation::Autoremove
+                | Operation::AutoremovePurge => remove::apply(&file, root)?,
                 Operation::Repair => {
                     let cache = repair::uses_repository(&file).then(cache).transpose()?;
                     repair::apply(&file, root, cache.as_deref())?;
@@ -320,6 +325,7 @@ fn dispatch() -> Result<()> {
         ["mark", mode, packages @ ..] => marks::dispatch(mode, packages, root)?,
         ["orphans"] => system::query(None, root)?,
         ["remove", package, options @ ..] => remove::dispatch(package, options, root)?,
+        ["autoremove", options @ ..] => remove::dispatch_autoremove(options, root)?,
         _ => return Err("invalid command; run fuc --help".into()),
     }
     Ok(())

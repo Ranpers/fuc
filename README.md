@@ -90,6 +90,13 @@ sudo fuc apply jq.remove
 
 The optional cleanup covers automatic packages orphaned by this removal. List packages you want to protect in `/etc/fuc/keep`, one per line, with optional `#` comments.
 
+Add `--purge` to delete configuration files as well. This also cleans up packages that were removed earlier but still hold configuration files. `fuc autoremove` removes every automatically installed package that nothing retained depends on, including orphans that predate the command; add `--purge` to delete their configuration files too.
+
+```sh
+fuc autoremove --purge --plan-out clean.remove
+sudo fuc apply clean.remove
+```
+
 Transactions are logged in `/var/lib/fuc/transactions/`. If a maintainer script fails, check dpkg's current state before retrying. Earlier steps may have completed.
 
 ## Repositories
@@ -136,7 +143,7 @@ On an existing Debian system, run `sudo fuc mark import-apt` to seed fuc's autom
 
 ## Scope and development
 
-fuc manages signed binary packages for the native architecture and `all`. Its solver handles versioned dependencies, alternatives, virtual packages, `Pre-Depends`, `Conflicts`, and `Breaks`. Support for `Recommends`, `Suggests`, phased updates, foreign-architecture installs, and system-wide autoremove is outside the current scope. On complex dependency graphs, fuc can choose a different upgrade plan from APT.
+fuc manages signed binary packages for the native architecture and `all`. Its solver handles versioned dependencies, alternatives, virtual packages, `Pre-Depends`, `Conflicts`, and `Breaks`. Support for `Recommends`, `Suggests`, phased updates, and foreign-architecture installs is outside the current scope. On complex dependency graphs, fuc can choose a different upgrade plan from APT.
 
 The Rust code has no third-party crate dependencies.
 

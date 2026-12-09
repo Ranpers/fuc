@@ -138,7 +138,11 @@ impl<'a> SavedPlan<'a> {
                     _ => return Err("invalid full-upgrade removal mode".into()),
                 },
             },
-            Operation::Remove | Operation::Repair => {
+            Operation::Remove
+            | Operation::Purge
+            | Operation::Autoremove
+            | Operation::AutoremovePurge
+            | Operation::Repair => {
                 return Err("expected an install or upgrade plan".into());
             }
         };
