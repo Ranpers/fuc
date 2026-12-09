@@ -480,7 +480,7 @@ fn phase_detail(machine: Option<&str>, source: &str, version: &str, percentage: 
         return format!("{percentage}% (machine id unavailable)");
     };
     let placement = crate::phased::placement(machine, source, version);
-    let deferred = placement > u64::from(percentage);
+    let deferred = placement >= u64::from(percentage);
     format!(
         "{percentage}% (machine {placement}, {})",
         if deferred { "deferred" } else { "included" }
@@ -679,12 +679,20 @@ mod tests {
         .expect("a machine with a non-zero placement");
         let placement = crate::phased::placement(machine, "aa", "1");
         assert_eq!(
-            phase_detail(Some(machine), "aa", "1", placement as u32),
-            format!("{placement}% (machine {placement}, included)")
+            phase_detail(Some(machine), "aa", "1", placement as u32 + 1),
+            format!("{}% (machine {placement}, included)", placement + 1)
         );
         assert_eq!(
-            phase_detail(Some(machine), "aa", "1", placement as u32 - 1),
-            format!("{}% (machine {placement}, deferred)", placement - 1)
+            phase_detail(Some(machine), "aa", "1", placement as u32),
+            format!("{placement}% (machine {placement}, deferred)")
+        );
+        assert_eq!(
+            phase_detail(Some(machine), "aa", "1", 0),
+            format!("0% (machine {placement}, deferred)")
+        );
+        assert_eq!(
+            phase_detail(Some(machine), "aa", "1", 100),
+            format!("100% (machine {placement}, included)")
         );
         assert_eq!(
             phase_detail(None, "aa", "1", 10),
@@ -722,7 +730,10 @@ mod tests {
             results[0].phase.as_ref().map(|phase| phase.detail.as_str()),
             Some(expected.as_str())
         );
-        let included = format!("aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{placement}\n");
+        let included = format!(
+            "aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{}\n",
+            placement + 1
+        );
         let results = upgrades(
             &included,
             status,

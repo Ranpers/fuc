@@ -1947,7 +1947,7 @@ mod tests {
         let mut solver = Solver::new("amd64", &status)?;
         solver.set_machine_id(Some(&machine));
         solver.add_index(
-            &phased_available("aa-live", "3", percentage),
+            &phased_available("aa-live", "3", percentage + 1),
             "trixie",
             MIRROR,
         )?;
