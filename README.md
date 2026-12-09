@@ -90,7 +90,7 @@ fuc remove jq --with-new-orphans --plan-out jq.remove
 sudo fuc apply jq.remove
 ```
 
-The optional cleanup covers automatic packages orphaned by this removal. List packages you want to protect in `/etc/fuc/keep`, one per line, with optional `#` comments.
+The optional cleanup covers automatic packages orphaned by this removal. List packages you want to protect in `/etc/fuc/keep`, one per line, with optional `#` comments. Like APT, automatic cleanup follows `Depends` and `Recommends` but not `Suggests` when deciding whether a package is still required; the removal report still lists suggestions that would be lost.
 
 Add `--purge` to delete configuration files as well. This also cleans up packages that were removed earlier but still hold configuration files. `fuc autoremove` removes every automatically installed package that nothing retained depends on, including orphans that predate the command; add `--purge` to delete their configuration files too.
 

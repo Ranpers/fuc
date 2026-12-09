@@ -197,6 +197,11 @@ impl<'a> Graph<'a> {
         }
         while let Some(id) = queue.pop_front() {
             for &group in &self.outgoing[id] {
+                // Suggestions do not keep a package installed; APT's autoremove
+                // ignores them, while the removal report still lists the impact.
+                if self.groups[group].field == "Suggests" {
+                    continue;
+                }
                 for &provider in &self.groups[group].providers {
                     if !excluded[provider] && !reached[provider] {
                         reached[provider] = true;
@@ -897,6 +902,37 @@ mod tests {
                 < keys.iter().position(|key| key == "lib:amd64")
         );
         assert!(keys.contains(&"other:amd64".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn autoremove_ignores_suggests_but_removal_reports_it() -> Result<()> {
+        let text = record("desktop", "Suggests: helper, tool | other")
+            + &record("helper", "Description: suggested")
+            + &record("tool", "Description: suggested tool")
+            + &record("other", "Description: suggested alternative");
+        let graph = Graph::read(&text, "amd64")?;
+        let automatic = HashSet::from(["helper", "tool", "other"]);
+        assert_eq!(
+            graph.unreachable(&automatic, &HashSet::new(), "amd64"),
+            ["helper:amd64", "other:amd64", "tool:amd64"]
+        );
+        let helper = graph.find("helper")?;
+        let plan = graph.removal(&[helper], &automatic, &HashSet::new(), "amd64", false)?;
+        assert!(
+            plan.impacts
+                .iter()
+                .any(|impact| impact.contains("Suggests"))
+        );
+
+        let recommended =
+            record("desktop", "Recommends: helper") + &record("helper", "Description: recommended");
+        let graph = Graph::read(&recommended, "amd64")?;
+        assert!(
+            graph
+                .unreachable(&HashSet::from(["helper"]), &HashSet::new(), "amd64")
+                .is_empty()
+        );
         Ok(())
     }
 
