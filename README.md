@@ -46,6 +46,8 @@ To install a local archive, use `fuc install ./package.deb --plan-out local.plan
 
 Full upgrades protect held and essential packages, as well as packages listed in `/etc/fuc/keep`. If an upgrade needs a replacement for a package it will remove, fuc can install the replacement first. Packages that cannot be upgraded in a supported order are kept back. Use `--no-remove` to require a removal-free full-upgrade plan.
 
+Phased updates are honoured: fuc hashes the source package, the version, and `/etc/machine-id` into a value between 0 and 100 and keeps a version back while that value is above its `Phased-Update-Percentage`. Deferred versions are not hidden: `fuc upgradable` lists them with the percentage, this machine's value, and the verdict, `fuc policy` shows the same for every version, and an upgrade plan says `Keep back foo=1.2 [phased 10%]`. fuc uses its own randomizer, so the deferred set differs from APT's.
+
 ### Check the package database
 
 After an interrupted package operation, run `fuc check` to see what still needs attention.
@@ -145,7 +147,7 @@ On an existing Debian system, run `sudo fuc mark import-apt` to seed fuc's autom
 
 ## Scope and development
 
-fuc manages signed binary packages for the native architecture and `all`. Its solver handles versioned dependencies, alternatives, virtual packages, `Pre-Depends`, `Recommends`, `Conflicts`, and `Breaks`. Recommended packages are installed by default; start fuc with `--no-install-recommends` to skip them. Phased updates are honoured: fuc derives a deterministic per-machine value from the source package, the version, and `/etc/machine-id`, and defers versions above the published `Phased-Update-Percentage` (the deferred set differs from APT's own randomizer). Support for `Suggests` and foreign-architecture installs is outside the current scope. On complex dependency graphs, fuc can choose a different upgrade plan from APT.
+fuc manages signed binary packages for the native architecture and `all`. Its solver handles versioned dependencies, alternatives, virtual packages, `Pre-Depends`, `Recommends`, `Conflicts`, and `Breaks`. Recommended packages are installed by default; start fuc with `--no-install-recommends` to skip them. Phased updates are honoured with a deterministic per-machine selection (see [Upgrade the system](#upgrade-the-system)). Support for `Suggests` and foreign-architecture installs is outside the current scope. On complex dependency graphs, fuc can choose a different upgrade plan from APT.
 
 The Rust code has no third-party crate dependencies.
 

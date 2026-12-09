@@ -340,8 +340,11 @@ impl Installation {
         }
         for &id in &plan.kept_back {
             outln!(
-                "  Keep back {} [held or no compatible plan]",
-                solver.packages[id].label()
+                "  Keep back {} [{}]",
+                solver.packages[id].label(),
+                plan.kept_back_reasons
+                    .get(&id)
+                    .map_or("held or no compatible plan", String::as_str)
             )?;
         }
         for (step, stage) in plan.stages.iter().enumerate() {

@@ -16,6 +16,9 @@ use crate::{Result, Scratch, capture, command, sha256_bytes};
 const QUERY_FILE: &str = "query-index";
 const MAX_QUERY: u64 = 32 * 1024 * 1024;
 const FORMAT: &str = "fuc-query-index";
+/// Column names of a query row, checked as a schema so an index written by an
+/// incompatible fuc is rebuilt instead of being misread.
+const COLUMNS: &str = "name,arch,version,suite,priority,repository,source,phased";
 
 struct Identity<'a> {
     native: &'a str,
@@ -31,6 +34,8 @@ struct Row<'a> {
     suite: &'a str,
     priority: i32,
     repository: &'a str,
+    source: &'a str,
+    phased: Option<u32>,
 }
 
 fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
@@ -44,7 +49,12 @@ fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
             priority: fields
                 .next()
                 .map_or(Some(500), |value| value.parse().ok())?,
-            repository: fields.next().unwrap_or(""),
+            repository: fields.next()?,
+            source: fields.next()?,
+            phased: match fields.next()? {
+                "-" => None,
+                value => Some(value.parse().ok()?),
+            },
         };
         fields.next().is_none().then_some(row)
     })
@@ -58,8 +68,13 @@ fn decode(document: &str, identity: &Identity<'_>, now: u64) -> Result<usize> {
         .split_once('\n')
         .ok_or("missing query index checksum")?;
     let mut fields = header.split('\t');
-    if fields.next() != Some(FORMAT)
-        || fields.next() != Some(identity.native)
+    if fields.next() != Some(FORMAT) {
+        return Err("query index has an unknown format".into());
+    }
+    if fields.next() != Some(COLUMNS) {
+        return Err("query index was written by an incompatible fuc; run update".into());
+    }
+    if fields.next() != Some(identity.native)
         || fields.next() != Some(identity.bundle.as_str())
         || fields.next() != Some(identity.keyring.as_str())
     {
@@ -120,7 +135,7 @@ fn save_index(
     body: &str,
 ) -> Result<()> {
     let header = format!(
-        "{FORMAT}\t{}\t{}\t{}\t{}\t{}\n",
+        "{FORMAT}\t{COLUMNS}\t{}\t{}\t{}\t{}\t{}\n",
         identity.native,
         identity.bundle,
         identity.keyring,
@@ -164,6 +179,8 @@ fn build_index<'a>(
         suite: std::sync::Arc<str>,
         repository: std::sync::Arc<str>,
         priority: i32,
+        source: String,
+        phased: Option<u32>,
     }
     let mut entries: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     let validity = repo::visit_indexes(
@@ -180,6 +197,14 @@ fn build_index<'a>(
                 }
                 let name = field(&record, "Package")?;
                 let version = field(&record, "Version")?;
+                let source_name = record
+                    .get("Source")
+                    .and_then(|value| value.split_whitespace().next())
+                    .unwrap_or(name);
+                let phased = record
+                    .get("Phased-Update-Percentage")
+                    .and_then(|value| value.trim().parse::<u32>().ok())
+                    .filter(|percentage| *percentage <= 100);
                 let priority = policy.priority(&record, Some(&source.origin), native)?;
                 let versions = entries.entry(name.to_owned()).or_default();
                 if let Some(other) = versions.iter_mut().find(|other| {
@@ -199,6 +224,8 @@ fn build_index<'a>(
                         suite: source.suite.clone(),
                         repository: source.mirror.clone(),
                         priority,
+                        source: source_name.to_owned(),
+                        phased,
                     });
                 }
             }
@@ -214,8 +241,16 @@ fn build_index<'a>(
         for entry in versions {
             writeln!(
                 &mut body,
-                "{name}\t{}\t{}\t{}\t{}\t{}",
-                entry.arch, entry.version, entry.suite, entry.priority, entry.repository
+                "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                entry.arch,
+                entry.version,
+                entry.suite,
+                entry.priority,
+                entry.repository,
+                entry.source,
+                entry
+                    .phased
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string())
             )?;
         }
     }
@@ -285,14 +320,19 @@ pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
             outln!("Installed: {}", field(&record, "Version")?)?;
         }
     }
-    outln!("VERSION\tARCHITECTURE\tPRIORITY\tSUITE\tREPOSITORY")?;
+    outln!("VERSION\tARCHITECTURE\tPRIORITY\tSUITE\tREPOSITORY\tPHASED")?;
+    let machine = crate::phased::machine_id();
     for row in rows(&body)
         .skip_while(|row| row.name < name)
         .take_while(|row| row.name == name)
     {
         if relevant(row.arch) {
+            let phased = row.phased.map_or_else(
+                || "-".to_owned(),
+                |percentage| phase_detail(machine.as_deref(), row.source, row.version, percentage),
+            );
             outln!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{phased}",
                 row.version,
                 row.arch,
                 row.priority,
@@ -426,12 +466,33 @@ struct Upgrade<'a> {
     current: Row<'a>,
     candidate: Row<'a>,
     state: &'static str,
+    phase: Option<Phase>,
 }
+
+struct Phase {
+    deferred: bool,
+    detail: String,
+}
+
+/// Describes the phase of one version for this machine.
+fn phase_detail(machine: Option<&str>, source: &str, version: &str, percentage: u32) -> String {
+    let Some(machine) = machine else {
+        return format!("{percentage}% (machine id unavailable)");
+    };
+    let placement = crate::phased::placement(machine, source, version);
+    let deferred = placement > u64::from(percentage);
+    format!(
+        "{percentage}% (machine {placement}, {})",
+        if deferred { "deferred" } else { "included" }
+    )
+}
+
 fn upgrades<'a>(
     body: &'a str,
     status: &'a str,
     native: &str,
     policy: &Policy,
+    machine: Option<&str>,
 ) -> Result<Vec<Upgrade<'a>>> {
     policy.prepare(status, None)?;
     let mut installed = HashMap::new();
@@ -464,6 +525,8 @@ fn upgrades<'a>(
             suite: "",
             priority: policy.priority(&record, None, native)?,
             repository: "",
+            source: "",
+            phased: None,
         };
         if installed
             .insert(name, (row, selection == Some("hold")))
@@ -494,12 +557,23 @@ fn upgrades<'a>(
             std::cmp::Ordering::Greater => false,
         };
         installed.remove(candidate.name);
+        let phase = candidate.phased.map(|percentage| Phase {
+            deferred: crate::phased::deferred(
+                machine,
+                candidate.source,
+                candidate.version,
+                percentage,
+            ),
+            detail: phase_detail(machine, candidate.source, candidate.version, percentage),
+        });
         let state = if held {
             "hold"
         } else if foreign.contains(candidate.name) {
             "co-installed foreign architecture"
         } else if downgrade {
             "pinned downgrade"
+        } else if phase.as_ref().is_some_and(|phase| phase.deferred) {
+            "phased"
         } else {
             "candidate"
         };
@@ -507,6 +581,7 @@ fn upgrades<'a>(
             current,
             candidate,
             state,
+            phase,
         });
     }
     Ok(result)
@@ -517,20 +592,23 @@ pub fn upgradable(cache: &Path) -> Result<()> {
     let status = fs::read_to_string(Path::new("/").join(STATUS_PATH))?;
     let policy = Policy::load()?;
     let body = load(cache, &native, &policy)?;
-    let rows = upgrades(&body, &status, &native, &policy)?;
+    let machine = crate::phased::machine_id();
+    let rows = upgrades(&body, &status, &native, &policy, machine.as_deref())?;
     if rows.is_empty() {
         outln!("No newer versions for installed packages in the supported indexes.")?;
         return Ok(());
     }
-    outln!("PACKAGE\tINSTALLED\tCANDIDATE\tSUITE\tSTATUS")?;
+    outln!("PACKAGE\tINSTALLED\tCANDIDATE\tSUITE\tSTATUS\tPHASED")?;
     for Upgrade {
         current,
         candidate,
         state,
+        phase,
     } in rows
     {
+        let phased = phase.map_or_else(|| "-".to_owned(), |phase| phase.detail);
         outln!(
-            "{}:{}\t{}\t{}\t{}\t{state}",
+            "{}:{}\t{}\t{}\t{}\t{state}\t{phased}",
             current.name,
             current.arch,
             current.version,
@@ -553,10 +631,10 @@ mod tests {
             keyring: "k".repeat(64),
         };
         let header = format!(
-            "{FORMAT}\tamd64\t{}\t{}\t100\t200\n",
+            "{FORMAT}\t{COLUMNS}\tamd64\t{}\t{}\t100\t200\n",
             identity.bundle, identity.keyring
         );
-        let body = "jq\tamd64\t1.2\ttrixie\n";
+        let body = "jq\tamd64\t1.2\ttrixie\t500\trepo\tjq\t-\n";
         let digest = sha256_bytes(format!("{header}{body}").as_bytes())?;
         let document = format!("{header}{digest}\n{body}");
         assert_eq!(&document[decode(&document, &identity, 200)?..], body);
@@ -574,8 +652,10 @@ mod tests {
             )
         };
         let status = installed("aa-held", "hold") + &installed("aa-normal", "install");
-        let body = "aa-held\tamd64\t2\ttrixie\naa-normal\tamd64\t3\ttrixie\naa-uninstalled\tamd64\t2\ttrixie\n";
-        let results = upgrades(body, &status, "amd64", &Policy::default())?;
+        let body = "aa-held\tamd64\t2\ttrixie\t500\trepo\taa-held\t-\n\
+                    aa-normal\tamd64\t3\ttrixie\t500\trepo\taa-normal\t-\n\
+                    aa-uninstalled\tamd64\t2\ttrixie\t500\trepo\taa-uninstalled\t-\n";
+        let results = upgrades(body, &status, "amd64", &Policy::default(), None)?;
         let found: Vec<_> = results
             .iter()
             .map(|row| (row.current.name, row.candidate.version, row.state))
@@ -584,6 +664,73 @@ mod tests {
             found,
             [("aa-held", "2", "hold"), ("aa-normal", "3", "candidate")]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn describes_phased_updates_for_this_machine() {
+        let machine = [
+            "0123456789abcdef",
+            "fedcba9876543210",
+            "0123456789abcdef0123456789abcdef",
+        ]
+        .into_iter()
+        .find(|machine| crate::phased::placement(machine, "aa", "1") > 0)
+        .expect("a machine with a non-zero placement");
+        let placement = crate::phased::placement(machine, "aa", "1");
+        assert_eq!(
+            phase_detail(Some(machine), "aa", "1", placement as u32),
+            format!("{placement}% (machine {placement}, included)")
+        );
+        assert_eq!(
+            phase_detail(Some(machine), "aa", "1", placement as u32 - 1),
+            format!("{}% (machine {placement}, deferred)", placement - 1)
+        );
+        assert_eq!(
+            phase_detail(None, "aa", "1", 10),
+            "10% (machine id unavailable)"
+        );
+    }
+
+    #[test]
+    fn reports_a_phased_candidate_in_the_upgrade_scan() -> Result<()> {
+        let machine = [
+            "0123456789abcdef",
+            "fedcba9876543210",
+            "0123456789abcdef0123456789abcdef",
+        ]
+        .into_iter()
+        .find(|machine| crate::phased::placement(machine, "aa-live", "2") > 0)
+        .expect("a machine with a non-zero placement");
+        let placement = crate::phased::placement(machine, "aa-live", "2");
+        let status =
+            "Package: aa-live\nVersion: 1\nArchitecture: amd64\nStatus: install ok installed\n\n";
+        let deferred = format!(
+            "aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{}\n",
+            placement - 1
+        );
+        let results = upgrades(
+            &deferred,
+            status,
+            "amd64",
+            &Policy::default(),
+            Some(machine),
+        )?;
+        assert_eq!(results[0].state, "phased");
+        let expected = format!("{}% (machine {placement}, deferred)", placement - 1);
+        assert_eq!(
+            results[0].phase.as_ref().map(|phase| phase.detail.as_str()),
+            Some(expected.as_str())
+        );
+        let included = format!("aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{placement}\n");
+        let results = upgrades(
+            &included,
+            status,
+            "amd64",
+            &Policy::default(),
+            Some(machine),
+        )?;
+        assert_eq!(results[0].state, "candidate");
         Ok(())
     }
 

@@ -13,30 +13,6 @@ const MAX_DECISIONS: usize = 256;
 const MAX_ATTEMPTS: usize = 25_000;
 const REMOVAL_BATCH: PackageId = PackageId::MAX;
 
-/// Deterministic per-machine value in `0..=100` for phased updates.
-///
-/// The repository format asks clients to seed a random number generator with
-/// `source-version-machine-id`; APT uses its own C++ engine. fuc derives the
-/// value from a stable 64-bit hash instead, so the deferred set is stable on
-/// one machine but differs from APT's selection.
-fn bucket(seed: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in seed.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash % 101
-}
-
-fn read_machine_id() -> Option<String> {
-    if std::env::var_os("SOURCE_DATE_EPOCH").is_some() {
-        return None;
-    }
-    let machine = std::fs::read_to_string("/etc/machine-id").ok()?;
-    let machine = machine.trim();
-    (!machine.is_empty()).then(|| machine.to_owned())
-}
-
 pub struct Package {
     pub name: String,
     pub arch: String,
@@ -155,6 +131,8 @@ pub struct Plan {
     pub removals: Vec<PackageId>,
     pub remove_after: usize,
     pub kept_back: Vec<PackageId>,
+    /// Why a package was left at its installed version, when known.
+    pub kept_back_reasons: HashMap<PackageId, String>,
 }
 
 pub struct Solver {
@@ -300,7 +278,7 @@ impl Solver {
             phased: Vec::new(),
             attempts: 0,
             install_recommends: true,
-            machine_id: read_machine_id(),
+            machine_id: crate::phased::machine_id(),
             system_keep: None,
             repair_reserved: None,
         }
@@ -534,8 +512,12 @@ impl Solver {
             if package.archive.is_none() || self.slots[package.slot].installed.is_none() {
                 continue;
             }
-            let seed = format!("{}-{}-{}", package.source, package.version, machine);
-            self.phased[id] = bucket(&seed) > u64::from(percentage);
+            self.phased[id] = crate::phased::deferred(
+                Some(machine),
+                &package.source,
+                &package.version,
+                percentage,
+            );
         }
     }
 
@@ -1032,6 +1014,7 @@ impl Solver {
             removals: selection.removed.clone(),
             remove_after: schedule.remove_after,
             kept_back: Vec::new(),
+            kept_back_reasons: HashMap::new(),
         }
     }
 
@@ -1187,6 +1170,7 @@ impl Solver {
         self.system_keep = allow_remove.then_some(keep);
         let mut candidates = Vec::new();
         let mut kept_back = Vec::new();
+        let mut kept_back_reasons = HashMap::new();
         for (slot, versions) in self.slots.iter().enumerate() {
             let Some(installed) = versions.installed else {
                 continue;
@@ -1200,15 +1184,25 @@ impl Solver {
             if preferred.peek().is_none() {
                 continue;
             }
-            let preferred: Vec<_> = preferred
-                .filter(|&id| self.allowed[id] && !self.phased[id])
+            let allowed: Vec<_> = preferred.filter(|&id| self.allowed[id]).collect();
+            let ready: Vec<_> = allowed
+                .iter()
+                .copied()
+                .filter(|&id| !self.phased[id])
                 .collect();
-            if preferred.is_empty() {
+            if ready.is_empty() {
+                if let Some(percentage) = allowed
+                    .iter()
+                    .filter_map(|&id| self.packages[id].phased_percentage)
+                    .max()
+                {
+                    kept_back_reasons.insert(installed, format!("phased {percentage}%"));
+                }
                 kept_back.push(installed);
             } else {
                 candidates.push(Target {
                     slot,
-                    versions: preferred,
+                    versions: ready,
                 });
             }
         }
@@ -1274,6 +1268,7 @@ impl Solver {
         self.system_keep = None;
         let mut plan = self.plan(&selection, targets, stages);
         plan.kept_back = kept_back;
+        plan.kept_back_reasons = kept_back_reasons;
         Ok(plan)
     }
 
@@ -1932,7 +1927,7 @@ mod tests {
         let (machine, percentage) = (0..100)
             .map(|index| format!("0123456789abcdef0123456789abc{index:03}"))
             .find_map(|machine| {
-                let value = bucket(&format!("aa-live-3-{machine}"));
+                let value = crate::phased::bucket(&format!("aa-live-3-{machine}"));
                 (value > 0).then_some((machine, value))
             })
             .expect("a machine id with a non-zero bucket");
@@ -1998,7 +1993,7 @@ mod tests {
         let (machine, percentage) = (0..100)
             .map(|index| format!("0123456789abcdef0123456789abc{index:03}"))
             .find_map(|machine| {
-                let value = bucket(&format!("aa-live-3-{machine}"));
+                let value = crate::phased::bucket(&format!("aa-live-3-{machine}"));
                 (value > 0).then_some((machine, value))
             })
             .expect("a machine id with a non-zero bucket");
@@ -2017,6 +2012,13 @@ mod tests {
                 .map(|&id| solver.packages[id].label())
                 .collect::<Vec<_>>(),
             ["aa-live:amd64=2"]
+        );
+        let reason = format!("phased {}%", percentage - 1);
+        assert_eq!(
+            plan.kept_back_reasons
+                .get(&plan.kept_back[0])
+                .map(String::as_str),
+            Some(reason.as_str())
         );
         Ok(())
     }

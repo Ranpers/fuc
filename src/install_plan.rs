@@ -288,7 +288,14 @@ pub fn render(
         writeln!(&mut document, "target\t{}", solver.packages[target].label())?;
     }
     for &id in &plan.kept_back {
-        writeln!(&mut document, "kept-back\t{}", solver.packages[id].label())?;
+        writeln!(
+            &mut document,
+            "kept-back\t{}\t{}",
+            solver.packages[id].label(),
+            plan.kept_back_reasons
+                .get(&id)
+                .map_or("held or no compatible plan", String::as_str)
+        )?;
     }
     if !plan.removals.is_empty() {
         writeln!(&mut document, "remove-after-stage\t{}", plan.remove_after)?;

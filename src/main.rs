@@ -28,6 +28,7 @@ mod install;
 mod install_plan;
 mod marks;
 mod output;
+mod phased;
 mod plan_file;
 mod policy;
 mod query;
