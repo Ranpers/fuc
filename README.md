@@ -46,6 +46,18 @@ To install a local archive, use `fuc install ./package.deb --plan-out local.plan
 
 Full upgrades protect held and essential packages, as well as packages listed in `/etc/fuc/keep`. If an upgrade needs a replacement for a package it will remove, fuc can install the replacement first. Packages that cannot be upgraded in a supported order are kept back. Use `--no-remove` to require a removal-free full-upgrade plan.
 
+### Check the package database
+
+After an interrupted package operation, run `fuc check` to see what still needs attention.
+
+```sh
+fuc check
+```
+
+The check reports unfinished dpkg states and unmet `Depends` and `Pre-Depends`. For each unmet dependency, it shows the packages already on the system and why they cannot satisfy the requirement. You can run it offline as a regular user.
+
+The exit status is `0` when the check finds no issues and `1` when it finds a problem or cannot complete the check.
+
 ### Inspect and remove packages
 
 Run `fuc why PACKAGE` to see which installed packages depend on it and which alternatives already satisfy those dependencies. Use `fuc orphans` to list automatically installed packages that are no longer required. Package names can be qualified as `name:arch` where needed.

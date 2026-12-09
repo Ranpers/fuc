@@ -3,6 +3,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("fuc requires Linux and is intended for Debian 13");
 
+mod check;
 mod config;
 mod control;
 mod install;
@@ -56,6 +57,7 @@ Usage: fuc [--cache DIR] COMMAND
   mark auto | manual | hold | unhold PACKAGE...
   mark showauto | showmanual | showhold
   apply FILE                     Validate and apply a saved transaction plan
+  check                          Report unfinished packages and unmet dependencies
   why PACKAGE                    Show installed reverse dependencies
   orphans                        List automatically installed packages that are no longer required
   remove PACKAGE [--plan-out FILE | --apply]
@@ -277,6 +279,7 @@ fn dispatch() -> Result<()> {
             }
         }
         ["why", package] => system::query(Some(package), root)?,
+        ["check"] => check::run(root)?,
         ["mark", mode, packages @ ..] => marks::dispatch(mode, packages, root)?,
         ["orphans"] => system::query(None, root)?,
         ["remove", package, options @ ..] => remove::dispatch(package, options, root)?,

@@ -178,6 +178,13 @@ pub struct Atom<'a> {
     pub version: Option<(&'a str, &'a str)>,
 }
 
+pub fn virtual_provides(text: &str) -> impl Iterator<Item = Result<(&str, Option<&str>)>> {
+    text.split(',').map(|item| {
+        let atom = Atom::parse(item)?;
+        Ok((atom.name, atom.version.map(|(_, version)| version)))
+    })
+}
+
 impl<'a> Atom<'a> {
     pub fn parse(text: &'a str) -> Result<Self> {
         let (name, constraint) = text
@@ -229,6 +236,23 @@ impl<'a> Atom<'a> {
                 _ => false,
             }
         })
+    }
+
+    pub fn accepts_architecture(
+        &self,
+        native: &str,
+        parent: &str,
+        provider: &str,
+        multi_arch: &str,
+    ) -> bool {
+        let parent = if parent == "all" { native } else { parent };
+        let provider = if provider == "all" { native } else { provider };
+        match self.qualifier {
+            Some("any") => multi_arch == "allowed",
+            Some("native") => provider == native,
+            Some(arch) => provider == arch,
+            None => multi_arch == "foreign" || provider == parent,
+        }
     }
 }
 

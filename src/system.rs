@@ -3,7 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::control::{Atom, field, records, split_package};
+use crate::control::{Atom, field, records, split_package, virtual_provides};
 use crate::marks::Marks;
 use crate::{Result, capture, command};
 
@@ -73,12 +73,9 @@ impl<'a> Graph<'a> {
             });
             provides.entry(name).or_default().push((id, Some(version)));
             if let Some(relation) = record.get("Provides") {
-                for item in relation.split(',') {
-                    let atom = Atom::parse(item)?;
-                    provides
-                        .entry(atom.name)
-                        .or_default()
-                        .push((id, atom.version.map(|(_, version)| version)));
+                for item in virtual_provides(relation) {
+                    let (name, version) = item?;
+                    provides.entry(name).or_default().push((id, version));
                 }
             }
         }
@@ -100,22 +97,12 @@ impl<'a> Graph<'a> {
                         for &(id, version) in provides.get(atom.name).into_iter().flatten() {
                             let dependent = &graph.packages[parent];
                             let provider = &graph.packages[id];
-                            let parent_arch = if dependent.arch == "all" {
-                                native
-                            } else {
-                                dependent.arch
-                            };
-                            let provider_arch = if provider.arch == "all" {
-                                native
-                            } else {
-                                provider.arch
-                            };
-                            let compatible = match atom.qualifier {
-                                Some("any") => provider.multi == "allowed",
-                                Some("native") => provider_arch == native,
-                                Some(arch) => provider_arch == arch,
-                                None => provider.multi == "foreign" || provider_arch == parent_arch,
-                            };
+                            let compatible = atom.accepts_architecture(
+                                native,
+                                dependent.arch,
+                                provider.arch,
+                                provider.multi,
+                            );
                             if compatible && atom.accepts(version) {
                                 providers.insert(id);
                             }
