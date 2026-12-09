@@ -7,25 +7,46 @@ use crate::plan_file::{Operation, PlanFile, check_size, digest, header};
 use crate::solver::{Plan, Solver};
 
 pub enum Request<'a> {
-    Install(Vec<&'a str>),
-    Local(&'a str),
-    Upgrade(Vec<&'a str>),
-    FullUpgrade { allow_remove: bool },
+    Install {
+        packages: Vec<&'a str>,
+        recommends: bool,
+    },
+    Local {
+        path: &'a str,
+        recommends: bool,
+    },
+    Upgrade {
+        packages: Vec<&'a str>,
+        recommends: bool,
+    },
+    FullUpgrade {
+        allow_remove: bool,
+        recommends: bool,
+    },
 }
 
 impl Request<'_> {
     pub fn operation(&self) -> Operation {
         match self {
-            Self::Install(_) => Operation::Install,
-            Self::Local(_) => Operation::LocalInstall,
-            Self::Upgrade(_) => Operation::Upgrade,
+            Self::Install { .. } => Operation::Install,
+            Self::Local { .. } => Operation::LocalInstall,
+            Self::Upgrade { .. } => Operation::Upgrade,
             Self::FullUpgrade { .. } => Operation::FullUpgrade,
+        }
+    }
+
+    pub fn recommends(&self) -> bool {
+        match self {
+            Self::Install { recommends, .. }
+            | Self::Local { recommends, .. }
+            | Self::Upgrade { recommends, .. }
+            | Self::FullUpgrade { recommends, .. } => *recommends,
         }
     }
 
     pub fn check(&self) -> Result<()> {
         match self {
-            Self::Install(packages) => {
+            Self::Install { packages, .. } => {
                 if packages.is_empty() {
                     return Err("install requires one or more package names".into());
                 }
@@ -34,7 +55,7 @@ impl Request<'_> {
                 }
                 Ok(())
             }
-            Self::Local(path) => {
+            Self::Local { path, .. } => {
                 if !Path::new(path).is_absolute() || path.chars().any(char::is_control) {
                     return Err(
                         "local plan requires an absolute .deb path without control characters"
@@ -43,7 +64,7 @@ impl Request<'_> {
                 }
                 Ok(())
             }
-            Self::Upgrade(packages) => {
+            Self::Upgrade { packages, .. } => {
                 if packages.is_empty() {
                     return Err("upgrade requires one or more installed package names".into());
                 }
@@ -130,23 +151,37 @@ pub fn check_install_request(request: &str) -> Result<()> {
     Ok(())
 }
 
+fn recommends<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<bool> {
+    match header(lines, "recommends")? {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err("invalid recommends choice in plan".into()),
+    }
+}
+
 impl<'a> SavedPlan<'a> {
     pub fn parse(document: &'a PlanFile) -> Result<Self> {
         let mut lines = document.fields();
         let request = match document.operation {
-            Operation::Install => {
-                Request::Install(header(&mut lines, "requests")?.split('\t').collect())
-            }
-            Operation::LocalInstall => Request::Local(header(&mut lines, "path")?),
-            Operation::Upgrade => {
-                Request::Upgrade(header(&mut lines, "requests")?.split('\t').collect())
-            }
+            Operation::Install => Request::Install {
+                packages: header(&mut lines, "requests")?.split('\t').collect(),
+                recommends: recommends(&mut lines)?,
+            },
+            Operation::LocalInstall => Request::Local {
+                path: header(&mut lines, "path")?,
+                recommends: recommends(&mut lines)?,
+            },
+            Operation::Upgrade => Request::Upgrade {
+                packages: header(&mut lines, "requests")?.split('\t').collect(),
+                recommends: recommends(&mut lines)?,
+            },
             Operation::FullUpgrade => Request::FullUpgrade {
                 allow_remove: match header(&mut lines, "mode")? {
                     "allow-remove" => true,
                     "no-remove" => false,
                     _ => return Err("invalid full-upgrade removal mode".into()),
                 },
+                recommends: recommends(&mut lines)?,
             },
             Operation::Remove
             | Operation::Purge
@@ -214,14 +249,14 @@ pub fn render(
 ) -> Result<String> {
     let mut document = request.operation().format().to_owned();
     match request {
-        Request::Install(packages) => {
+        Request::Install { packages, .. } => {
             writeln!(&mut document, "\nrequests\t{}", packages.join("\t"))?
         }
-        Request::Local(path) => writeln!(&mut document, "\npath\t{path}")?,
-        Request::Upgrade(packages) => {
+        Request::Local { path, .. } => writeln!(&mut document, "\npath\t{path}")?,
+        Request::Upgrade { packages, .. } => {
             writeln!(&mut document, "\nrequests\t{}", packages.join("\t"))?
         }
-        Request::FullUpgrade { allow_remove } => {
+        Request::FullUpgrade { allow_remove, .. } => {
             let mode = if *allow_remove {
                 "allow-remove"
             } else {
@@ -230,6 +265,11 @@ pub fn render(
             writeln!(&mut document, "\nmode\t{mode}")?;
         }
     }
+    writeln!(
+        &mut document,
+        "recommends\t{}",
+        if request.recommends() { "yes" } else { "no" }
+    )?;
     writeln!(
         &mut document,
         "architecture\t{}\nstatus-sha256\t{}\nindexes-sha256\t{}",
@@ -297,7 +337,7 @@ mod tests {
         let path = dir.path.join("install.plan");
         let format = Operation::Install.format();
         let document = format!(
-            "{format}\nrequests\tjq\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
+            "{format}\nrequests\tjq\nrecommends\tyes\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
             "a".repeat(64),
             "b".repeat(64)
         );
@@ -305,7 +345,9 @@ mod tests {
         assert!(save(&path, "replacement").is_err());
         let file = PlanFile::read(&path)?;
         let saved = SavedPlan::parse(&file)?;
-        assert!(matches!(&saved.request, Request::Install(names) if names.as_slice() == ["jq"]));
+        assert!(
+            matches!(&saved.request, Request::Install { packages, .. } if packages.as_slice() == ["jq"])
+        );
         assert!(
             saved
                 .verify_document(&document.replace("jq:amd64=1", "jq:amd64=2"))

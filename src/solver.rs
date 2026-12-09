@@ -23,6 +23,7 @@ pub struct Package {
     multi_arch: String,
     depends: String,
     pre_depends: String,
+    recommends: String,
     conflicts: String,
     breaks: String,
     replaces: String,
@@ -49,6 +50,7 @@ impl Package {
             multi_arch: value("Multi-Arch"),
             depends: value("Depends"),
             pre_depends: value("Pre-Depends"),
+            recommends: value("Recommends"),
             conflicts: value("Conflicts"),
             breaks: value("Breaks"),
             replaces: value("Replaces"),
@@ -104,6 +106,7 @@ struct Dependency {
 
 struct Rules {
     requires: Vec<Dependency>,
+    recommends: Vec<Dependency>,
     excludes: HashSet<PackageId>,
     replaces: HashSet<PackageId>,
 }
@@ -127,6 +130,7 @@ pub struct Solver {
     rules: HashMap<PackageId, Rules>,
     allowed: Vec<bool>,
     attempts: usize,
+    install_recommends: bool,
     system_keep: Option<HashSet<String>>,
     repair_reserved: Option<HashSet<String>>,
 }
@@ -138,6 +142,7 @@ struct Selection {
     active: Vec<usize>,
     removed: Vec<PackageId>,
     repair_targets: HashSet<PackageId>,
+    skipped_recommends: HashSet<(PackageId, usize)>,
 }
 
 impl Selection {
@@ -154,6 +159,7 @@ impl Selection {
             active,
             removed: Vec::new(),
             repair_targets: HashSet::new(),
+            skipped_recommends: HashSet::new(),
         }
     }
 
@@ -193,6 +199,8 @@ struct Issue {
     choices: Vec<PackageId>,
     held: BTreeSet<PackageId>,
     removals: Vec<PackageId>,
+    /// Set for an unsatisfied Recommends group, which may be skipped.
+    recommend: Option<(PackageId, usize)>,
 }
 
 struct Target {
@@ -252,6 +260,7 @@ impl Solver {
             rules: HashMap::new(),
             allowed: Vec::new(),
             attempts: 0,
+            install_recommends: true,
             system_keep: None,
             repair_reserved: None,
         }
@@ -297,11 +306,19 @@ impl Solver {
             solver.add(package)?;
         }
         solver.repair_reserved = Some(reserved);
+        // Repair installs missing dependencies only, never recommendations.
+        solver.install_recommends = false;
         Ok(solver)
     }
 
     fn effective_arch<'a>(&'a self, arch: &'a str) -> &'a str {
         if arch == "all" { &self.native } else { arch }
+    }
+
+    /// Recommendations are installed by default; disabled for repair and by
+    /// the `--no-install-recommends` option.
+    pub fn set_recommends(&mut self, enabled: bool) {
+        self.install_recommends = enabled;
     }
 
     fn add(&mut self, mut package: Package) -> Result<()> {
@@ -515,24 +532,10 @@ impl Solver {
         let arch = self.effective_arch(&package.arch);
         let mut requires = Vec::new();
         for (field, pre) in [(&package.pre_depends, true), (&package.depends, false)] {
-            for group in field
-                .split(',')
-                .map(str::trim)
-                .filter(|group| !group.is_empty())
-            {
-                let mut providers = Vec::new();
-                for alternative in group.split('|') {
-                    providers.extend(self.matching(&Atom::parse(alternative)?, arch, false));
-                }
-                let mut seen = HashSet::new();
-                providers.retain(|id| seen.insert(*id));
-                requires.push(Dependency {
-                    expression: group.split_whitespace().collect::<Vec<_>>().join(" "),
-                    pre,
-                    providers,
-                });
-            }
+            self.expand_groups(&mut requires, field, arch, pre)?;
         }
+        let mut recommends = Vec::new();
+        self.expand_groups(&mut recommends, &package.recommends, arch, false)?;
         let mut excludes = HashSet::new();
         for expression in [&package.breaks, &package.conflicts]
             .into_iter()
@@ -563,9 +566,37 @@ impl Solver {
         }
         Ok(Rules {
             requires,
+            recommends,
             excludes,
             replaces,
         })
+    }
+
+    fn expand_groups(
+        &self,
+        target: &mut Vec<Dependency>,
+        field: &str,
+        arch: &str,
+        pre: bool,
+    ) -> Result<()> {
+        for group in field
+            .split(',')
+            .map(str::trim)
+            .filter(|group| !group.is_empty())
+        {
+            let mut providers = Vec::new();
+            for alternative in group.split('|') {
+                providers.extend(self.matching(&Atom::parse(alternative)?, arch, false));
+            }
+            let mut seen = HashSet::new();
+            providers.retain(|id| seen.insert(*id));
+            target.push(Dependency {
+                expression: group.split_whitespace().collect::<Vec<_>>().join(" "),
+                pre,
+                providers,
+            });
+        }
+        Ok(())
     }
 
     fn ensure_rules(&mut self, id: PackageId) -> Result<()> {
@@ -645,6 +676,7 @@ impl Solver {
                         .into_iter()
                         .filter(|&candidate| self.removable(selection, candidate))
                         .collect(),
+                    recommend: None,
                 }));
             }
             if self.repair_reserved.is_some()
@@ -703,6 +735,42 @@ impl Solver {
                         .then_some(id)
                         .into_iter()
                         .collect(),
+                    recommend: None,
+                }));
+            }
+            // Recommendations apply to packages this transaction installs or
+            // upgrades, and may be skipped when they cannot be satisfied.
+            if !self.install_recommends || self.slots[slot].installed == Some(id) {
+                continue;
+            }
+            for (index, group) in rules.recommends.iter().enumerate() {
+                if group
+                    .providers
+                    .iter()
+                    .any(|&provider| self.picked(selection, provider))
+                    || selection.skipped_recommends.contains(&(id, index))
+                {
+                    continue;
+                }
+                let mut seen = HashSet::new();
+                let choices = group
+                    .providers
+                    .iter()
+                    .copied()
+                    .filter(|&candidate| {
+                        self.selectable(selection, candidate) && seen.insert(candidate)
+                    })
+                    .collect();
+                return Ok(Some(Issue {
+                    reason: format!(
+                        "{} Recommends: {}",
+                        self.packages[id].label(),
+                        group.expression
+                    ),
+                    choices,
+                    held: BTreeSet::new(),
+                    removals: Vec::new(),
+                    recommend: Some((id, index)),
                 }));
             }
         }
@@ -756,6 +824,20 @@ impl Solver {
                 limited @ Outcome::Limited(_) => return Ok(limited),
             }
             selection.restore(slot, id);
+        }
+        if let Some(marker) = issue.recommend {
+            // Nothing can satisfy this recommendation, so leave it out.
+            if self.attempts >= MAX_ATTEMPTS {
+                return Ok(Outcome::Limited(format!(
+                    "removal search limit reached: {}",
+                    issue.reason
+                )));
+            }
+            self.attempts += 1;
+            selection.skipped_recommends.insert(marker);
+            let outcome = self.satisfy(selection, depth + 1)?;
+            selection.skipped_recommends.remove(&marker);
+            return Ok(outcome);
         }
         let mut reason = match last {
             Some(reason) if reason != issue.reason => {
@@ -1675,6 +1757,91 @@ mod tests {
             .err()
             .expect("conflicting versions must be rejected");
         assert!(error.to_string().contains("aa-lib"));
+        Ok(())
+    }
+
+    #[test]
+    fn installs_recommended_packages_by_default() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index =
+            available("aa-app", "1", "Recommends: aa-extra") + &available("aa-extra", "1", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        let mut stages = names(&solver, &plan);
+        assert_eq!(stages.len(), 1);
+        stages[0].sort();
+        assert_eq!(stages, [["aa-app:amd64=1", "aa-extra:amd64=1"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_a_recommendation_that_cannot_be_installed() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index = available("aa-app", "1", "Recommends: aa-conflicting")
+            + &available("aa-conflicting", "1", "Conflicts: aa-app");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(names(&solver, &plan), [["aa-app:amd64=1"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_out_recommendations_when_disabled() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        solver.set_recommends(false);
+        let index =
+            available("aa-app", "1", "Recommends: aa-extra") + &available("aa-extra", "1", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(names(&solver, &plan), [["aa-app:amd64=1"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_add_recommendations_of_installed_packages() -> Result<()> {
+        let status = installed("aa-existing", "Recommends: aa-extra");
+        let mut solver = Solver::new("amd64", &status)?;
+        let index = available("aa-app", "1", "") + &available("aa-extra", "1", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(names(&solver, &plan), [["aa-app:amd64=1"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn picks_a_satisfiable_recommendation_alternative() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index = available("aa-app", "1", "Recommends: aa-broken | aa-fine")
+            + &available("aa-broken", "1", "Depends: aa-missing")
+            + &available("aa-fine", "1", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        let mut stages = names(&solver, &plan);
+        assert_eq!(stages.len(), 1);
+        stages[0].sort();
+        assert_eq!(stages, [["aa-app:amd64=1", "aa-fine:amd64=1"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_does_not_install_recommendations() -> Result<()> {
+        let status =
+            installed("aa-client", "Depends: aa-missing").replace("ok installed", "ok unpacked");
+        let index =
+            available("aa-missing", "1", "Recommends: aa-extra") + &available("aa-extra", "1", "");
+        let mut solver = repair_solver(&status, &index)?;
+        let (plan, blocked) = solver.repair()?;
+        assert!(blocked.is_empty());
+        let archives: Vec<_> = plan
+            .stages
+            .iter()
+            .flatten()
+            .filter_map(|&id| {
+                let package = &solver.packages[id];
+                package.archive.as_ref().map(|_| package.name.as_str())
+            })
+            .collect();
+        assert_eq!(archives, ["aa-missing"]);
         Ok(())
     }
 

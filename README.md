@@ -145,7 +145,7 @@ On an existing Debian system, run `sudo fuc mark import-apt` to seed fuc's autom
 
 ## Scope and development
 
-fuc manages signed binary packages for the native architecture and `all`. Its solver handles versioned dependencies, alternatives, virtual packages, `Pre-Depends`, `Conflicts`, and `Breaks`. Support for `Recommends`, `Suggests`, phased updates, and foreign-architecture installs is outside the current scope. On complex dependency graphs, fuc can choose a different upgrade plan from APT.
+fuc manages signed binary packages for the native architecture and `all`. Its solver handles versioned dependencies, alternatives, virtual packages, `Pre-Depends`, `Recommends`, `Conflicts`, and `Breaks`. Recommended packages are installed by default; start fuc with `--no-install-recommends` to skip them. Support for `Suggests`, phased updates, and foreign-architecture installs is outside the current scope. On complex dependency graphs, fuc can choose a different upgrade plan from APT.
 
 The Rust code has no third-party crate dependencies.
 

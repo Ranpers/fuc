@@ -219,8 +219,9 @@ impl Installation {
             configuration_sha256: configuration(&native, &policy, keep.as_deref())?,
         };
         let mut solver = Solver::with_policy(&binding.native, &status, &policy)?;
+        solver.set_recommends(request.recommends());
         let plan = match request {
-            Request::Local(path) => {
+            Request::Local { path, .. } => {
                 let local = work.join("input.deb");
                 let archive = repo::Archive::read_local(Path::new(path), &local)?;
                 binding.local_sha256 = Some(archive.sha256().to_owned());
@@ -247,7 +248,7 @@ impl Installation {
                     }
                 }
             }
-            Request::Install(_) | Request::Upgrade(_) | Request::FullUpgrade { .. } => {
+            Request::Install { .. } | Request::Upgrade { .. } | Request::FullUpgrade { .. } => {
                 binding.indexes_sha256 = index_catalog(cache, work, &native, &mut solver, &policy)?;
                 if let Some(saved) = saved {
                     saved.binding.check(&binding, operation)?;
@@ -260,16 +261,16 @@ impl Installation {
                     );
                 }
                 let plan = match request {
-                    Request::Install(packages) => solver.solve_many(packages)?,
-                    Request::Upgrade(packages) => solver.upgrade(packages)?,
-                    Request::FullUpgrade { allow_remove } => solver.full_upgrade(
+                    Request::Install { packages, .. } => solver.solve_many(packages)?,
+                    Request::Upgrade { packages, .. } => solver.upgrade(packages)?,
+                    Request::FullUpgrade { allow_remove, .. } => solver.full_upgrade(
                         keep_entries(keep.as_deref().unwrap_or_default())?
                             .into_iter()
                             .map(str::to_owned)
                             .collect(),
                         *allow_remove,
                     )?,
-                    Request::Local(_) => unreachable!("handled above"),
+                    Request::Local { .. } => unreachable!("handled above"),
                 };
                 if profile() {
                     errln!(
@@ -478,7 +479,12 @@ fn marks_digest(marks: Option<&str>) -> Result<Option<String>> {
         .transpose()
 }
 
-pub fn install(cache: &Path, requests: &[&str], action: Action<'_>) -> Result<()> {
+pub fn install(
+    cache: &Path,
+    requests: &[&str],
+    recommends: bool,
+    action: Action<'_>,
+) -> Result<()> {
     let local: Vec<_> = requests
         .iter()
         .filter(|request| request.contains('/') || request.ends_with(".deb"))
@@ -489,17 +495,48 @@ pub fn install(cache: &Path, requests: &[&str], action: Action<'_>) -> Result<()
         }
         let path = fs::canonicalize(requests[0])?;
         let path = path.to_str().ok_or("local .deb path must be UTF-8")?;
-        return run_transaction(cache, &Request::Local(path), action);
+        return run_transaction(cache, &Request::Local { path, recommends }, action);
     }
-    run_transaction(cache, &Request::Install(requests.to_vec()), action)
+    run_transaction(
+        cache,
+        &Request::Install {
+            packages: requests.to_vec(),
+            recommends,
+        },
+        action,
+    )
 }
 
-pub fn upgrade(cache: &Path, packages: &[&str], action: Action<'_>) -> Result<()> {
-    run_transaction(cache, &Request::Upgrade(packages.to_vec()), action)
+pub fn upgrade(
+    cache: &Path,
+    packages: &[&str],
+    recommends: bool,
+    action: Action<'_>,
+) -> Result<()> {
+    run_transaction(
+        cache,
+        &Request::Upgrade {
+            packages: packages.to_vec(),
+            recommends,
+        },
+        action,
+    )
 }
 
-pub fn full_upgrade(cache: &Path, allow_remove: bool, action: Action<'_>) -> Result<()> {
-    run_transaction(cache, &Request::FullUpgrade { allow_remove }, action)
+pub fn full_upgrade(
+    cache: &Path,
+    allow_remove: bool,
+    recommends: bool,
+    action: Action<'_>,
+) -> Result<()> {
+    run_transaction(
+        cache,
+        &Request::FullUpgrade {
+            allow_remove,
+            recommends,
+        },
+        action,
+    )
 }
 
 fn run_transaction(cache: &Path, request: &Request<'_>, action: Action<'_>) -> Result<()> {
