@@ -394,6 +394,21 @@ fn install_options<'a>(mut arguments: &'a [&str]) -> Result<(Vec<&'a str>, Actio
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so a reader that closes stdout turns into a write
+    // error that println! reports as a panic. Exit the way a Unix filter does.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        if message.contains("Broken pipe") {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
     match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
