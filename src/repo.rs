@@ -20,6 +20,8 @@ pub const INDEX_BUNDLE: &str = "indexes-v1";
 const BUNDLE_MAGIC: &[u8; 8] = b"FUCIDX2\n";
 const DETACHED: u64 = 1 << 63;
 const BUNDLE_MAX: u64 = 4 * 1024 * 1024 * 1024;
+const COMPARE_MAX: usize = 8 * 1024 * 1024;
+const FETCH_PARALLEL: usize = 4;
 
 #[derive(Clone)]
 struct FileInfo {
@@ -550,6 +552,8 @@ pub struct ScanValidity {
 
 struct BundleInfo {
     dates: Vec<u64>,
+    /// Raw Release and signature blocks, kept to detect an unchanged update.
+    releases: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     blocks: HashMap<String, (u64, u64)>,
     validity: ScanValidity,
 }
@@ -597,6 +601,7 @@ fn read_bundle(
     }
     let mut info = BundleInfo {
         dates: Vec::with_capacity(sources.entries.len()),
+        releases: Vec::new(),
         blocks: HashMap::new(),
         validity: ScanValidity {
             latest_release: 0,
@@ -636,6 +641,10 @@ fn read_bundle(
         )?;
         watermark.check(&source.uri, &source.suite, release.date)?;
         info.dates.push(release.date);
+        if visitor.is_none() {
+            let signature = signature.map(fs::read).transpose()?;
+            info.releases.push((fs::read(&release_file)?, signature));
+        }
         info.validity.latest_release = info.validity.latest_release.max(release.date);
         info.validity.valid_until = info.validity.valid_until.min(release.valid_until);
         let suite: Arc<str> = Arc::from(source.suite.as_str());
@@ -692,6 +701,16 @@ fn read_bundle(
     }
     if bundle.stream_position()? != size || bundle.read(&mut [0])? != 0 {
         return Err("repository cache size does not match the signed metadata; run update".into());
+    }
+    // Comparing metadata byte for byte is only an optimisation for the next
+    // update; keep it bounded instead of holding large Releases in memory.
+    let compared: usize = info
+        .releases
+        .iter()
+        .map(|(release, signature)| release.len() + signature.as_ref().map_or(0, Vec::len))
+        .sum();
+    if compared > COMPARE_MAX {
+        info.releases.clear();
     }
     Ok((bundle.into_inner(), info))
 }
@@ -752,6 +771,99 @@ pub fn update(cache: &Path) -> Result<()> {
         }
     }
     let staged = work.path.join("bundle");
+    let index_file = work.path.join("network-Packages");
+    // Fetch every Release before writing anything, so an unchanged repository
+    // leaves the existing bundle and indexes untouched. Fetches overlap
+    // because each Release costs a round trip; authentication stays serial
+    // because gpgv decodes keyrings into shared scratch paths.
+    let mut staged_releases = Vec::with_capacity(sources.entries.len());
+    let parallel = std::thread::available_parallelism()
+        .map_or(1, |cpus| cpus.get())
+        .min(FETCH_PARALLEL);
+    for (offset, chunk) in sources.entries.chunks(parallel).enumerate() {
+        let fetched = std::thread::scope(|scope| {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    let number = offset + index;
+                    let release = work.path.join(format!("release-{number}"));
+                    let signature = work.path.join(format!("signature-{number}"));
+                    let (job_release, job_signature) = (release.clone(), signature.clone());
+                    let job = scope.spawn(move || -> std::result::Result<bool, String> {
+                        let prefix = source.prefix();
+                        let inrelease = fetch_optional(
+                            &format!("{prefix}/InRelease"),
+                            &job_release,
+                            RELEASE_MAX,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        if inrelease {
+                            return Ok(false);
+                        }
+                        fetch(&format!("{prefix}/Release"), &job_release, RELEASE_MAX)
+                            .map_err(|error| error.to_string())?;
+                        fetch(
+                            &format!("{prefix}/Release.gpg"),
+                            &job_signature,
+                            RELEASE_MAX,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        Ok(true)
+                    });
+                    (release, signature, job)
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|(release, signature, job)| {
+                    let detached = job.join().map_err(|_| "repository fetch worker failed")??;
+                    Ok((release, signature, detached))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        staged_releases.extend(fetched);
+    }
+    let mut fetched = Vec::with_capacity(sources.entries.len());
+    for ((release_path, signature_path, detached), source) in
+        staged_releases.into_iter().zip(&sources.entries)
+    {
+        let signature = detached.then_some(signature_path.as_path());
+        let release =
+            authenticated_release(&release_path, signature, &work.path, source, &arch, true)?;
+        watermark.check(&source.uri, &source.suite, release.date)?;
+        let bytes = fs::read(&release_path)?;
+        let signature = signature.map(fs::read).transpose()?;
+        fetched.push((release, bytes, signature));
+    }
+    let unchanged = previous.as_ref().is_some_and(|(_, info)| {
+        info.releases.len() == fetched.len()
+            && info
+                .releases
+                .iter()
+                .zip(&fetched)
+                .all(|(before, (_, bytes, signature))| {
+                    before.0.as_slice() == bytes.as_slice()
+                        && before.1.as_ref() == signature.as_ref()
+                })
+            && watermark.bundle().is_some_and(|stored| {
+                sha256_file(&cache.join(INDEX_BUNDLE)).is_ok_and(|digest| digest == stored)
+            })
+    });
+    if unchanged {
+        if Sources::load(&arch)?.trust()? != configuration {
+            return Err(
+                "repository configuration or keys changed during update; rerun the command".into(),
+            );
+        }
+        for source in &sources.entries {
+            println!(
+                "Verified {} {} (metadata unchanged)",
+                source.uri, source.suite
+            );
+        }
+        watermark.store()?;
+        return Ok(());
+    }
     let mut bundle = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -761,38 +873,19 @@ pub fn update(cache: &Path) -> Result<()> {
         bundle.write_all(BUNDLE_MAGIC)?;
         bundle.write_all(sources.layout()?.as_bytes())?;
     }
-    let release_file = work.path.join("network-Release");
-    let signature_file = work.path.join("network-Release.gpg");
-    let index_file = work.path.join("network-Packages");
-    for source in &sources.entries {
+    for ((release, release_bytes, signature), source) in fetched.into_iter().zip(&sources.entries) {
         let prefix = source.prefix();
         let suite = &source.suite;
-        let signature =
-            if fetch_optional(&format!("{prefix}/InRelease"), &release_file, RELEASE_MAX)? {
-                None
-            } else {
-                fetch(&format!("{prefix}/Release"), &release_file, RELEASE_MAX)?;
-                fetch(
-                    &format!("{prefix}/Release.gpg"),
-                    &signature_file,
-                    RELEASE_MAX,
-                )?;
-                Some(signature_file.as_path())
-            };
-        let release =
-            authenticated_release(&release_file, signature, &work.path, source, &arch, true)?;
-        watermark.check(&source.uri, &source.suite, release.date)?;
         watermark.record(&source.uri, &source.suite, release.date);
-        let size =
-            fs::metadata(&release_file)?.len() | if signature.is_some() { DETACHED } else { 0 };
+        let size = release_bytes.len() as u64 | if signature.is_some() { DETACHED } else { 0 };
         bundle.write_all(&size.to_le_bytes())?;
-        io::copy(&mut File::open(&release_file)?, &mut bundle)?;
-        if let Some(signature) = signature {
-            bundle.write_all(&fs::metadata(signature)?.len().to_le_bytes())?;
-            io::copy(&mut File::open(signature)?, &mut bundle)?;
+        bundle.write_all(&release_bytes)?;
+        if let Some(signature) = &signature {
+            bundle.write_all(&(signature.len() as u64).to_le_bytes())?;
+            bundle.write_all(signature)?;
         }
         let mut reused = 0;
-        let mut fetched = 0;
+        let mut downloaded = 0;
         for (_, index) in release.indexes {
             let reused_index = previous.as_mut().is_some_and(|(file, info)| {
                 reuse_block(file, &info.blocks, &index, &index_file).is_ok_and(|reused| reused)
@@ -815,7 +908,7 @@ pub fn update(cache: &Path) -> Result<()> {
                     fetch(&format!("{prefix}/{}", index.path), &index_file, index.size)?;
                 }
                 index.verify(&index_file)?;
-                fetched += 1;
+                downloaded += 1;
             }
             io::copy(&mut File::open(&index_file)?, &mut bundle)?;
             if bundle.stream_position()? > BUNDLE_MAX {
@@ -823,7 +916,7 @@ pub fn update(cache: &Path) -> Result<()> {
             }
         }
         println!(
-            "Verified {} {suite} ({arch} and architecture-independent packages, {reused} reused, {fetched} downloaded)",
+            "Verified {} {suite} ({arch} and architecture-independent packages, {reused} reused, {downloaded} downloaded)",
             source.uri
         );
     }
@@ -833,8 +926,10 @@ pub fn update(cache: &Path) -> Result<()> {
         );
     }
     bundle.sync_all()?;
+    let digest = sha256_file(&staged)?;
     fs::rename(staged, cache.join(INDEX_BUNDLE))?;
     File::open(cache)?.sync_all()?;
+    watermark.set_bundle(&digest);
     watermark.store()?;
     Ok(())
 }

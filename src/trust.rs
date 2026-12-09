@@ -100,6 +100,7 @@ pub fn open_private(path: &Path, limit: u64) -> Result<Option<File>> {
 pub struct Watermark {
     path: PathBuf,
     dates: BTreeMap<Key, u64>,
+    bundle: Option<String>,
 }
 
 impl Watermark {
@@ -109,6 +110,7 @@ impl Watermark {
             return Ok(Self {
                 path,
                 dates: BTreeMap::new(),
+                bundle: None,
             });
         };
         let mut document = String::new();
@@ -116,8 +118,12 @@ impl Watermark {
         if document.len() as u64 > MAX_BYTES {
             return Err(unusable(&path, "the file exceeds the size limit"));
         }
-        let dates = parse(&document, &path)?;
-        Ok(Self { path, dates })
+        let (dates, bundle) = parse(&document, &path)?;
+        Ok(Self {
+            path,
+            dates,
+            bundle,
+        })
     }
 
     /// Refuses a Release that is older than the one already accepted.
@@ -144,6 +150,15 @@ impl Watermark {
         *recorded = (*recorded).max(date);
     }
 
+    /// The digest of the bundle written with the recorded dates.
+    pub fn bundle(&self) -> Option<&str> {
+        self.bundle.as_deref()
+    }
+
+    pub fn set_bundle(&mut self, digest: &str) {
+        self.bundle = Some(digest.to_owned());
+    }
+
     pub fn store(&self) -> Result<()> {
         if self.dates.len() > MAX_ENTRIES {
             return Err(format!(
@@ -156,6 +171,9 @@ impl Watermark {
         let mut body = String::new();
         for ((uri, suite), date) in &self.dates {
             writeln!(body, "{date}\t{uri}\t{suite}")?;
+        }
+        if let Some(bundle) = &self.bundle {
+            writeln!(body, "bundle\t{bundle}")?;
         }
         let checksum = sha256_bytes(format!("{header}{body}").as_bytes())?;
         if (header.len() + checksum.len() + body.len() + 1) as u64 > MAX_BYTES {
@@ -181,7 +199,7 @@ impl Watermark {
     }
 }
 
-fn parse(document: &str, path: &Path) -> Result<BTreeMap<Key, u64>> {
+fn parse(document: &str, path: &Path) -> Result<(BTreeMap<Key, u64>, Option<String>)> {
     let (header, rest) = document
         .split_once('\n')
         .ok_or_else(|| unusable(path, "missing header"))?;
@@ -202,11 +220,27 @@ fn parse(document: &str, path: &Path) -> Result<BTreeMap<Key, u64>> {
         return Err(unusable(path, "checksum mismatch"));
     }
     let mut dates = BTreeMap::new();
+    let mut bundle = None;
     for line in body.lines() {
         let mut fields = line.split('\t');
-        let (Some(date), Some(uri), Some(suite), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (first, second, third, fourth) =
+            (fields.next(), fields.next(), fields.next(), fields.next());
+        if fourth.is_some() {
+            return Err(unusable(path, "malformed entry"));
+        }
+        if first == Some("bundle") {
+            let (Some(digest), None) = (second, third) else {
+                return Err(unusable(path, "malformed entry"));
+            };
+            if !valid_digest(digest) {
+                return Err(unusable(path, "invalid bundle digest"));
+            }
+            if bundle.replace(digest.to_owned()).is_some() {
+                return Err(unusable(path, "duplicate bundle digest"));
+            }
+            continue;
+        }
+        let (Some(date), Some(uri), Some(suite)) = (first, second, third) else {
             return Err(unusable(path, "malformed entry"));
         };
         let date = date
@@ -228,7 +262,14 @@ fn parse(document: &str, path: &Path) -> Result<BTreeMap<Key, u64>> {
             return Err(unusable(path, "too many sources"));
         }
     }
-    Ok(dates)
+    Ok((dates, bundle))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn unusable(path: &Path, detail: &str) -> Box<dyn std::error::Error> {
@@ -261,6 +302,8 @@ mod tests {
         assert!(watermark.check(SOURCE, "trixie", 10).is_ok());
         watermark.record(SOURCE, "trixie", 200);
         watermark.record(SOURCE, "trixie", 100);
+        let digest = "b".repeat(64);
+        watermark.set_bundle(&digest);
         watermark.store()?;
 
         let stored = Watermark::load(&cache)?;
@@ -268,6 +311,7 @@ mod tests {
             stored.dates.get(&(SOURCE.to_owned(), "trixie".to_owned())),
             Some(&200)
         );
+        assert_eq!(stored.bundle(), Some(digest.as_str()));
         assert!(stored.check(SOURCE, "trixie", 200).is_ok());
         assert!(stored.check(SOURCE, "trixie", 201).is_ok());
         assert!(stored.check(SOURCE, "trixie", 199).is_err());
@@ -285,7 +329,7 @@ mod tests {
         let body = format!("200\t{SOURCE}\ttrixie\n");
         let checksum = sha256_bytes(format!("{header}{body}").as_bytes())?;
         private_file(&path, &format!("{header}{checksum}\n{body}"))?;
-        assert!(Watermark::load(&cache).is_ok());
+        assert!(Watermark::load(&cache)?.bundle().is_none());
 
         private_file(
             &path,
@@ -293,6 +337,11 @@ mod tests {
         )?;
         assert!(Watermark::load(&cache).is_err());
         private_file(&path, "garbage")?;
+        assert!(Watermark::load(&cache).is_err());
+
+        let invalid = "bundle\tnot-a-digest\n";
+        let checksum = sha256_bytes(format!("{header}{invalid}").as_bytes())?;
+        private_file(&path, &format!("{header}{checksum}\n{invalid}"))?;
         assert!(Watermark::load(&cache).is_err());
         Ok(())
     }
