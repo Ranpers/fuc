@@ -753,7 +753,7 @@ pub fn update(cache: &Path) -> Result<()> {
         return Err("no binary repositories are configured for the native architecture".into());
     }
     let mut watermark = Watermark::load(cache)?;
-    let mut previous = if cache.join(INDEX_BUNDLE).exists() {
+    let previous = if cache.join(INDEX_BUNDLE).exists() {
         match read_bundle(cache, &work.path, &arch, &sources, &watermark, None) {
             Ok(bundle) => Some(bundle),
             Err(error) => {
@@ -771,7 +771,6 @@ pub fn update(cache: &Path) -> Result<()> {
         }
     }
     let staged = work.path.join("bundle");
-    let index_file = work.path.join("network-Packages");
     // Fetch every Release before writing anything, so an unchanged repository
     // leaves the existing bundle and indexes untouched. Fetches overlap
     // because each Release costs a round trip; authentication stays serial
@@ -864,6 +863,55 @@ pub fn update(cache: &Path) -> Result<()> {
         watermark.store()?;
         return Ok(());
     }
+    // Stage every index block first, reusing or downloading each one in
+    // parallel, then assemble the bundle in source order so its bytes stay
+    // deterministic.
+    let bundle_path = cache.join(INDEX_BUNDLE);
+    let bundle_path = bundle_path.as_path();
+    let work_dir = work.path.as_path();
+    let mut jobs = Vec::new();
+    let mut counts = Vec::with_capacity(sources.entries.len());
+    for ((release, _, _), source) in fetched.iter().zip(&sources.entries) {
+        counts.push(release.indexes.len());
+        let prefix = source.prefix();
+        for (_, index) in &release.indexes {
+            jobs.push(IndexJob {
+                number: jobs.len(),
+                prefix: prefix.clone(),
+                by_hash: release.by_hash,
+                index: index.clone(),
+            });
+        }
+    }
+    let parallel = std::thread::available_parallelism()
+        .map_or(1, |cpus| cpus.get())
+        .min(FETCH_PARALLEL);
+    let blocks = previous.as_ref().map(|(_, info)| &info.blocks);
+    let mut staged_indexes = Vec::with_capacity(jobs.len());
+    for chunk in jobs.chunks(parallel) {
+        let results = std::thread::scope(|scope| -> Result<Vec<(PathBuf, bool)>> {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|job| {
+                    scope.spawn(move || -> std::result::Result<bool, String> {
+                        stage_index(job, work_dir, blocks, bundle_path)
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .zip(chunk)
+                .map(|(handle, job)| {
+                    let reused = handle
+                        .join()
+                        .map_err(|_| "repository index worker failed")??;
+                    Ok((work_dir.join(format!("index-{}", job.number)), reused))
+                })
+                .collect()
+        })?;
+        staged_indexes.extend(results);
+    }
     let mut bundle = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -873,8 +921,10 @@ pub fn update(cache: &Path) -> Result<()> {
         bundle.write_all(BUNDLE_MAGIC)?;
         bundle.write_all(sources.layout()?.as_bytes())?;
     }
-    for ((release, release_bytes, signature), source) in fetched.into_iter().zip(&sources.entries) {
-        let prefix = source.prefix();
+    let mut cursor = 0;
+    for (((release, release_bytes, signature), source), count) in
+        fetched.into_iter().zip(&sources.entries).zip(&counts)
+    {
         let suite = &source.suite;
         watermark.record(&source.uri, &source.suite, release.date);
         let size = release_bytes.len() as u64 | if signature.is_some() { DETACHED } else { 0 };
@@ -886,34 +936,18 @@ pub fn update(cache: &Path) -> Result<()> {
         }
         let mut reused = 0;
         let mut downloaded = 0;
-        for (_, index) in release.indexes {
-            let reused_index = previous.as_mut().is_some_and(|(file, info)| {
-                reuse_block(file, &info.blocks, &index, &index_file).is_ok_and(|reused| reused)
-            });
-            if reused_index {
+        for _ in 0..*count {
+            let (path, was_reused) = &staged_indexes[cursor];
+            if *was_reused {
                 reused += 1;
             } else {
-                if release.by_hash {
-                    let path = index.path.rsplit_once('/').map_or("", |(dir, _)| dir);
-                    let dir = if path.is_empty() {
-                        prefix.clone()
-                    } else {
-                        format!("{prefix}/{path}")
-                    };
-                    let by_hash = format!("{dir}/by-hash/SHA256/{}", index.hash);
-                    if !fetch_optional(&by_hash, &index_file, index.size)? {
-                        fetch(&format!("{prefix}/{}", index.path), &index_file, index.size)?;
-                    }
-                } else {
-                    fetch(&format!("{prefix}/{}", index.path), &index_file, index.size)?;
-                }
-                index.verify(&index_file)?;
                 downloaded += 1;
             }
-            io::copy(&mut File::open(&index_file)?, &mut bundle)?;
+            io::copy(&mut File::open(path)?, &mut bundle)?;
             if bundle.stream_position()? > BUNDLE_MAX {
                 return Err("repository cache exceeds the combined size limit".into());
             }
+            cursor += 1;
         }
         println!(
             "Verified {} {suite} ({arch} and architecture-independent packages, {reused} reused, {downloaded} downloaded)",
@@ -932,6 +966,53 @@ pub fn update(cache: &Path) -> Result<()> {
     watermark.set_bundle(&digest);
     watermark.store()?;
     Ok(())
+}
+
+/// A signed index that still has to be copied from the previous bundle or
+/// downloaded, before it is appended to the new bundle in source order.
+struct IndexJob {
+    number: usize,
+    prefix: String,
+    by_hash: bool,
+    index: FileInfo,
+}
+
+fn stage_index(
+    job: &IndexJob,
+    work: &Path,
+    blocks: Option<&HashMap<String, (u64, u64)>>,
+    bundle: &Path,
+) -> Result<bool> {
+    let destination = work.join(format!("index-{}", job.number));
+    let reused = match (blocks, File::open(bundle)) {
+        (Some(blocks), Ok(mut previous)) => {
+            reuse_block(&mut previous, blocks, &job.index, &destination).is_ok_and(|reused| reused)
+        }
+        _ => false,
+    };
+    if reused {
+        return Ok(true);
+    }
+    if job.by_hash {
+        let dir = job.index.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let base = if dir.is_empty() {
+            job.prefix.clone()
+        } else {
+            format!("{}/{}", job.prefix, dir)
+        };
+        let by_hash = format!("{base}/by-hash/SHA256/{}", job.index.hash);
+        if fetch_optional(&by_hash, &destination, job.index.size)? {
+            job.index.verify(&destination)?;
+            return Ok(false);
+        }
+    }
+    fetch(
+        &format!("{}/{}", job.prefix, job.index.path),
+        &destination,
+        job.index.size,
+    )?;
+    job.index.verify(&destination)?;
+    Ok(false)
 }
 
 fn update_lock(cache: &Path) -> Result<File> {
