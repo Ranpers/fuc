@@ -2,7 +2,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Result;
 use crate::check::Database;
-use crate::control::{Atom, Record, field, package_records, records, split_package, version_cmp};
+use crate::control::{
+    Atom, Record, arch_matches, field, package_records, records, split_package, version_cmp,
+};
 use crate::policy::{Policy, compare};
 use crate::repo::{Archive, IndexSource};
 
@@ -795,7 +797,7 @@ impl Solver {
                     && (version.is_some()
                         || package.archive.is_none()
                         || package.priority >= self.installed_priority(slot))
-                    && (target == name || package.arch == arch)
+                    && arch_matches(&self.native, Some(arch), &package.arch)
                     && version.is_none_or(|wanted| version_cmp(&package.version, wanted).is_eq())
             })
             .collect();
@@ -859,7 +861,7 @@ impl Solver {
             .installed
             .expect("upgrade target has an installed version");
         let installed = &self.packages[installed_id];
-        if arch.is_some_and(|arch| arch != installed.arch) {
+        if !arch_matches(&self.native, arch, &installed.arch) {
             return Err(format!("upgrade target {request} is not installed").into());
         }
         if key.1 != self.native {
@@ -1479,6 +1481,14 @@ mod tests {
         )
     }
 
+    fn installed_all(name: &str, relations: &str) -> String {
+        installed(name, relations).replace("Architecture: amd64", "Architecture: all")
+    }
+
+    fn available_all(name: &str, version: &str, relations: &str) -> String {
+        available(name, version, relations).replace("Architecture: amd64", "Architecture: all")
+    }
+
     fn names(solver: &Solver, plan: &Plan) -> Vec<Vec<String>> {
         plan.stages
             .iter()
@@ -1792,6 +1802,29 @@ mod tests {
         let plan = solver.upgrade(&["aa-live"])?;
         assert!(plan.stages.is_empty());
         assert_eq!(solver.packages[plan.targets[0]].label(), "aa-live:amd64=2");
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_architecture_independent_packages_by_native_qualifier() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        solver.add_index(&available_all("aa-tools", "1", ""), "trixie", MIRROR)?;
+        let plan = solver.solve("aa-tools:amd64")?;
+        assert_eq!(names(&solver, &plan), [["aa-tools:all=1"]]);
+        let plan = solver.solve("aa-tools")?;
+        assert_eq!(names(&solver, &plan), [["aa-tools:all=1"]]);
+        assert!(solver.solve("aa-tools:i386").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_architecture_independent_packages_by_native_qualifier() -> Result<()> {
+        let status = installed_all("aa-tools", "");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&available_all("aa-tools", "2", ""), "trixie", MIRROR)?;
+        let plan = solver.upgrade(&["aa-tools:amd64"])?;
+        assert_eq!(names(&solver, &plan), [["aa-tools:all=2"]]);
+        assert!(solver.upgrade(&["aa-tools:i386"]).is_err());
         Ok(())
     }
 }

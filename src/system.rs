@@ -3,7 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::control::{Atom, field, records, split_package, virtual_provides};
+use crate::control::{Atom, arch_matches, field, records, split_package, virtual_provides};
 use crate::marks::Marks;
 use crate::{Result, capture, command};
 
@@ -40,6 +40,7 @@ impl Group<'_> {
 }
 
 struct Graph<'a> {
+    native: &'a str,
     packages: Vec<Package<'a>>,
     groups: Vec<Group<'a>>,
     outgoing: Vec<Vec<usize>>,
@@ -47,7 +48,7 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn read(data: &'a str, native: &str) -> Result<Self> {
+    fn read(data: &'a str, native: &'a str) -> Result<Self> {
         let installed: Vec<_> = records(data)
             .filter(|record| {
                 record
@@ -80,6 +81,7 @@ impl<'a> Graph<'a> {
             }
         }
         let mut graph = Self {
+            native,
             outgoing: vec![Vec::new(); packages.len()],
             reverse: vec![Vec::new(); packages.len()],
             packages,
@@ -128,7 +130,7 @@ impl<'a> Graph<'a> {
     fn find(&self, text: &str) -> Result<usize> {
         let (name, arch) = split_package(text)?;
         let mut matches = self.packages.iter().enumerate().filter(|(_, package)| {
-            package.name == name && arch.is_none_or(|arch| package.arch == arch)
+            package.name == name && arch_matches(self.native, arch, package.arch)
         });
         let (id, _) = matches
             .next()
@@ -556,6 +558,17 @@ mod tests {
             + &record("helper", "Description: sample");
         let graph = Graph::read(&text, "amd64")?;
         assert_eq!(graph.groups[0].providers, BTreeSet::from([2, 3]));
+        Ok(())
+    }
+
+    #[test]
+    fn finds_architecture_independent_packages_by_native_qualifier() -> Result<()> {
+        let text = record("aa-tools", "Description: sample")
+            .replace("Architecture: amd64", "Architecture: all");
+        let graph = Graph::read(&text, "amd64")?;
+        assert_eq!(graph.find("aa-tools:amd64")?, 0);
+        assert_eq!(graph.find("aa-tools")?, 0);
+        assert!(graph.find("aa-tools:i386").is_err());
         Ok(())
     }
 

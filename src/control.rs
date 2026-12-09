@@ -114,6 +114,15 @@ pub fn split_package(value: &str) -> Result<(&str, Option<&str>)> {
     Ok((name, arch))
 }
 
+/// True when a package built for `package` satisfies a request for `requested`.
+/// An absent qualifier accepts native and architecture-independent packages.
+/// dpkg treats `all` as native, so `foo:amd64` selects an `all` package on amd64.
+pub fn arch_matches(native: &str, requested: Option<&str>, package: &str) -> bool {
+    requested.map_or(package == native || package == "all", |requested| {
+        package == requested || (package == "all" && requested == native)
+    })
+}
+
 pub fn version_cmp(left: &str, right: &str) -> Ordering {
     fn parts(value: &str) -> (&str, &str, &str) {
         let (epoch, rest) = value.split_once(':').unwrap_or(("0", value));
@@ -260,6 +269,21 @@ impl<'a> Atom<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn treats_architecture_all_packages_as_native() {
+        assert!(arch_matches("amd64", None, "amd64"));
+        assert!(arch_matches("amd64", None, "all"));
+        assert!(!arch_matches("amd64", None, "i386"));
+        assert!(arch_matches("amd64", Some("amd64"), "amd64"));
+        assert!(arch_matches("amd64", Some("amd64"), "all"));
+        assert!(arch_matches("amd64", Some("all"), "all"));
+        assert!(!arch_matches("amd64", Some("i386"), "all"));
+        assert!(!arch_matches("amd64", Some("amd64"), "i386"));
+        assert!(!arch_matches("amd64", Some("all"), "amd64"));
+        assert!(arch_matches("arm64", Some("arm64"), "all"));
+        assert!(!arch_matches("arm64", Some("amd64"), "all"));
+    }
 
     #[test]
     fn agrees_with_dpkg_version_order() -> Result<()> {

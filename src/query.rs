@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::Sources;
-use crate::control::{field, records, split_package, version_cmp};
+use crate::control::{arch_matches, field, records, split_package, version_cmp};
 use crate::policy::{Policy, compare};
 use crate::repo::{self, INDEX_BUNDLE, ScanValidity};
 use crate::system::STATUS_PATH;
@@ -271,11 +271,7 @@ pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
     let status = fs::read_to_string(Path::new("/").join(STATUS_PATH))?;
     let policy = Policy::load()?;
     let body = load(cache, &native, &policy)?;
-    let relevant = |arch: &str| {
-        requested_arch.map_or(arch == native || arch == "all", |requested| {
-            arch == requested
-        })
-    };
+    let relevant = |arch: &str| arch_matches(&native, requested_arch, arch);
     println!("{target}");
     for record in crate::control::records_named(&status, name) {
         let arch = field(&record, "Architecture")?;

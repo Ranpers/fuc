@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{Source, Sources};
-use crate::control::{Record, architecture, field, records, split_package};
+use crate::control::{Record, arch_matches, architecture, field, records, split_package};
 use crate::policy::{Policy, ReleaseOrigin, compare};
 use crate::{Result, Scratch, capture, command, launch_error, sha256_file, sha256_input};
 
@@ -898,9 +898,7 @@ pub fn download(cache: &Path, target: &str, output_dir: &Path) -> Result<()> {
         policy.prepare(text, Some(&source.origin))?;
         for record in crate::control::records_named(text, name) {
             let candidate_arch = field(&record, "Architecture")?;
-            if (candidate_arch != native && candidate_arch != "all")
-                || arch.is_some_and(|arch| arch != candidate_arch)
-            {
+            if !arch_matches(&native, arch, candidate_arch) {
                 continue;
             }
             let version = field(&record, "Version")?;
