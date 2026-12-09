@@ -10,6 +10,7 @@ pub enum Request<'a> {
     Install {
         packages: Vec<&'a str>,
         recommends: bool,
+        reinstall: bool,
     },
     Local {
         path: &'a str,
@@ -41,6 +42,13 @@ impl Request<'_> {
             | Self::Local { recommends, .. }
             | Self::Upgrade { recommends, .. }
             | Self::FullUpgrade { recommends, .. } => *recommends,
+        }
+    }
+
+    pub fn reinstall(&self) -> bool {
+        match self {
+            Self::Install { reinstall, .. } => *reinstall,
+            _ => false,
         }
     }
 
@@ -152,10 +160,14 @@ pub fn check_install_request(request: &str) -> Result<()> {
 }
 
 fn recommends<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<bool> {
-    match header(lines, "recommends")? {
+    choice(lines, "recommends")
+}
+
+fn choice<'a>(lines: &mut impl Iterator<Item = &'a str>, key: &str) -> Result<bool> {
+    match header(lines, key)? {
         "yes" => Ok(true),
         "no" => Ok(false),
-        _ => Err("invalid recommends choice in plan".into()),
+        _ => Err(format!("invalid {key} choice in plan").into()),
     }
 }
 
@@ -166,6 +178,7 @@ impl<'a> SavedPlan<'a> {
             Operation::Install => Request::Install {
                 packages: header(&mut lines, "requests")?.split('\t').collect(),
                 recommends: recommends(&mut lines)?,
+                reinstall: choice(&mut lines, "reinstall")?,
             },
             Operation::LocalInstall => Request::Local {
                 path: header(&mut lines, "path")?,
@@ -270,6 +283,13 @@ pub fn render(
         "recommends\t{}",
         if request.recommends() { "yes" } else { "no" }
     )?;
+    if matches!(request, Request::Install { .. }) {
+        writeln!(
+            &mut document,
+            "reinstall\t{}",
+            if request.reinstall() { "yes" } else { "no" }
+        )?;
+    }
     writeln!(
         &mut document,
         "architecture\t{}\nstatus-sha256\t{}\nindexes-sha256\t{}",
@@ -344,7 +364,7 @@ mod tests {
         let path = dir.path.join("install.plan");
         let format = Operation::Install.format();
         let document = format!(
-            "{format}\nrequests\tjq\nrecommends\tyes\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
+            "{format}\nrequests\tjq\nrecommends\tyes\nreinstall\tno\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
             "a".repeat(64),
             "b".repeat(64)
         );

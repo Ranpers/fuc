@@ -146,6 +146,7 @@ pub struct Solver {
     phased: Vec<bool>,
     attempts: usize,
     install_recommends: bool,
+    reinstall: bool,
     machine_id: Option<String>,
     system_keep: Option<HashSet<String>>,
     repair_reserved: Option<HashSet<String>>,
@@ -278,6 +279,7 @@ impl Solver {
             phased: Vec::new(),
             attempts: 0,
             install_recommends: true,
+            reinstall: false,
             machine_id: crate::phased::machine_id(),
             system_keep: None,
             repair_reserved: None,
@@ -337,6 +339,11 @@ impl Solver {
     /// the `--no-install-recommends` option.
     pub fn set_recommends(&mut self, enabled: bool) {
         self.install_recommends = enabled;
+    }
+
+    /// Reinstall the installed version instead of upgrading it.
+    pub fn set_reinstall(&mut self, enabled: bool) {
+        self.reinstall = enabled;
     }
 
     #[cfg(test)]
@@ -910,22 +917,37 @@ impl Solver {
         let arch = arch.unwrap_or(&self.native);
         let key = (name.to_owned(), self.effective_arch(arch).to_owned());
         let slot = self.slot_ids.get(&key).copied().ok_or_else(|| format!("{target} has no real package in the installed state or supported repository indexes"))?;
+        let installed = self.slots[slot].installed;
+        let reinstall_only = self.reinstall && installed.is_some() && version.is_none();
         let versions: Vec<_> = self.slots[slot]
             .versions
             .iter()
             .copied()
             .filter(|&id| {
                 let package = &self.packages[id];
-                self.allowed[id]
-                    && (version.is_some() || !self.phased[id])
+                let archived_same = self.reinstall
+                    && package.archive.is_some()
+                    && installed.is_some_and(|installed| {
+                        version_cmp(&package.version, &self.packages[installed].version).is_eq()
+                    });
+                (self.allowed[id] || archived_same)
+                    && (version.is_some() || archived_same || !self.phased[id])
                     && (version.is_some()
                         || package.archive.is_none()
                         || package.priority >= self.installed_priority(slot))
+                    && (!reinstall_only || archived_same)
                     && arch_matches(&self.native, Some(arch), &package.arch)
                     && version.is_none_or(|wanted| version_cmp(&package.version, wanted).is_eq())
             })
             .collect();
         if versions.is_empty() {
+            if reinstall_only && let Some(installed) = installed {
+                return Err(format!(
+                    "{request} is installed at {}, but that version is not in the supported indexes; reinstall from a local .deb instead",
+                    self.packages[installed].label()
+                )
+                .into());
+            }
             return Err(format!(
                 "no eligible version of {request}: check pin priorities, package hold, architecture and downgrade policy"
             )
@@ -1919,6 +1941,33 @@ mod tests {
             })
             .collect();
         assert_eq!(archives, ["aa-missing"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reinstalls_the_installed_version_on_request() -> Result<()> {
+        let status = installed("aa-app", "");
+        let index = available("aa-app", "1", "") + &available("aa-app", "2", "");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(names(&solver, &plan), [["aa-app:amd64=2"]]);
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        solver.set_reinstall(true);
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(names(&solver, &plan), [["aa-app:amd64=1"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn reinstall_requires_the_installed_version_in_the_indexes() -> Result<()> {
+        let status = installed("aa-app", "");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&available("aa-app", "2", ""), "trixie", MIRROR)?;
+        solver.set_reinstall(true);
+        assert!(solver.solve("aa-app").is_err());
         Ok(())
     }
 

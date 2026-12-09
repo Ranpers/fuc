@@ -220,6 +220,7 @@ impl Installation {
         };
         let mut solver = Solver::with_policy(&binding.native, &status, &policy)?;
         solver.set_recommends(request.recommends());
+        solver.set_reinstall(request.reinstall());
         let plan = match request {
             Request::Local { path, .. } => {
                 let local = work.join("input.deb");
@@ -486,6 +487,7 @@ pub fn install(
     cache: &Path,
     requests: &[&str],
     recommends: bool,
+    reinstall: bool,
     action: Action<'_>,
 ) -> Result<()> {
     let local: Vec<_> = requests
@@ -505,6 +507,7 @@ pub fn install(
         &Request::Install {
             packages: requests.to_vec(),
             recommends,
+            reinstall,
         },
         action,
     )

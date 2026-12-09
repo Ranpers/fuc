@@ -65,7 +65,8 @@ Usage: fuc [--cache DIR] [--no-install-recommends] COMMAND
   policy PACKAGE                 Show available versions and pin priorities
   download PACKAGE[=VERSION] [DIR]
                                  Download and verify a .deb
-  install PACKAGE...            Resolve dependencies and preview an installation
+  install PACKAGE... [--reinstall]
+                                 Resolve dependencies and preview an installation
   install ./FILE.deb             Preview installation of a local Debian archive
   install PACKAGE... --plan-out FILE
                                  Save the verified installation plan
@@ -266,11 +267,11 @@ fn dispatch() -> Result<()> {
         ["download", package] => repo::download(&cache()?, package, Path::new("."))?,
         ["download", package, output] => repo::download(&cache()?, package, Path::new(output))?,
         ["install", arguments @ ..] => {
-            let (packages, action) = install_options(arguments)?;
+            let (packages, reinstall, action) = install_options(arguments)?;
             if matches!(action, Action::Apply) {
                 root_required()?;
             }
-            install::install(&cache()?, &packages, recommends, action)?;
+            install::install(&cache()?, &packages, recommends, reinstall, action)?;
         }
         ["upgradable"] | ["upgrade", "--scan"] => query::upgradable(&cache()?)?,
         ["full-upgrade" | "dist-upgrade", options @ ..] => {
@@ -392,10 +393,11 @@ fn full_upgrade_options<'a>(mut args: &'a [&str]) -> Result<(bool, Action<'a>)> 
     Ok((allow_remove, action))
 }
 
-fn install_options<'a>(mut arguments: &'a [&str]) -> Result<(Vec<&'a str>, Action<'a>)> {
+fn install_options<'a>(mut arguments: &'a [&str]) -> Result<(Vec<&'a str>, bool, Action<'a>)> {
     let mut packages = Vec::new();
     let mut action = Action::Preview;
     let mut explicit_preview = false;
+    let mut reinstall = false;
     while let Some((argument, rest)) = arguments.split_first() {
         arguments = rest;
         match *argument {
@@ -405,6 +407,7 @@ fn install_options<'a>(mut arguments: &'a [&str]) -> Result<(Vec<&'a str>, Actio
             "--apply" if !explicit_preview && matches!(action, Action::Preview) => {
                 action = Action::Apply
             }
+            "--reinstall" if !reinstall => reinstall = true,
             "--plan-out" if matches!(action, Action::Preview) => {
                 let (file, rest) = arguments
                     .split_first()
@@ -422,7 +425,7 @@ fn install_options<'a>(mut arguments: &'a [&str]) -> Result<(Vec<&'a str>, Actio
     if packages.is_empty() {
         return Err("install requires one or more package names".into());
     }
-    Ok((packages, action))
+    Ok((packages, reinstall, action))
 }
 
 fn main() -> ExitCode {

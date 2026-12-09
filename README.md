@@ -33,7 +33,7 @@ sudo fuc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/fuc" apply jq.plan
 
 The cache defaults to `$XDG_CACHE_HOME/fuc` or `$HOME/.cache/fuc`. Passing the path explicitly under `sudo` lets root use the same cache as your regular account. When you apply a plan, fuc checks the state it was built from, verifies the archives, and takes the dpkg frontend lock before making changes. Save a fresh plan if the package state, repository snapshot, or relevant configuration has changed.
 
-To install a local archive, use `fuc install ./package.deb --plan-out local.plan` and apply it the same way. A local package can be installed offline when its dependencies are already satisfied.
+To install a local archive, use `fuc install ./package.deb --plan-out local.plan` and apply it the same way. A local package can be installed offline when its dependencies are already satisfied. Use `fuc install PACKAGE --reinstall` to install the installed version again, for example to repair a damaged file; that version must still be in the supported indexes.
 
 ### Upgrade the system
 
