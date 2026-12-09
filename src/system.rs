@@ -338,24 +338,25 @@ impl<'a> Graph<'a> {
 
     fn removal(
         &self,
-        target: &str,
+        targets: &[usize],
         automatic: &HashSet<&str>,
         keep: &HashSet<&str>,
         native: &str,
         cleanup: bool,
     ) -> Result<RemovalPlan> {
-        let id = self.find(target)?;
-        let package = &self.packages[id];
-        if !package.removable(keep) {
-            return Err(format!(
-                "{} is protected, held, or listed in the keep policy",
-                package.key()
-            )
-            .into());
-        }
         let mut removed = vec![false; self.packages.len()];
         let before = self.reachable(automatic, keep, native, &removed, None);
-        removed[id] = true;
+        for &id in targets {
+            let package = &self.packages[id];
+            if !package.removable(keep) {
+                return Err(format!(
+                    "{} is protected, held, or listed in the keep policy",
+                    package.key()
+                )
+                .into());
+            }
+            removed[id] = true;
+        }
         self.removal_impacts(&removed)?;
         // Keep pre-existing orphans and their providers when walking the post-removal graph.
         let after = self.reachable(automatic, keep, native, &removed, Some(&before));
@@ -372,10 +373,18 @@ impl<'a> Graph<'a> {
             }
         }
         let impacts = self.removal_impacts(&removed)?;
-        let target = Some(InstalledPackage::from(package));
-        let batch = self.removal_batch(Some(id), &removed);
+        let preferred = if targets.len() == 1 {
+            targets.first().copied()
+        } else {
+            None
+        };
+        let batch = self.removal_batch(preferred, &removed);
+        let targets = targets
+            .iter()
+            .map(|&id| InstalledPackage::from(&self.packages[id]))
+            .collect();
         Ok(RemovalPlan {
-            target,
+            targets,
             batch,
             candidates,
             impacts,
@@ -401,7 +410,7 @@ impl<'a> Graph<'a> {
         let impacts = self.removal_impacts(&removed)?;
         let batch = self.removal_batch(None, &removed);
         Ok(RemovalPlan {
-            target: None,
+            targets: Vec::new(),
             batch,
             candidates: Vec::new(),
             impacts,
@@ -437,7 +446,7 @@ impl InstalledPackage {
 }
 
 pub struct RemovalPlan {
-    pub target: Option<InstalledPackage>,
+    pub targets: Vec<InstalledPackage>,
     pub batch: Vec<InstalledPackage>,
     pub candidates: Vec<InstalledPackage>,
     pub impacts: Vec<String>,
@@ -514,15 +523,47 @@ impl Snapshot {
         keep_entries(&self.policy)
     }
 
-    pub fn removal(&self, target: &str, cleanup: bool) -> Result<RemovalPlan> {
+    pub fn removal(&self, targets: &[&str], cleanup: bool, purge: bool) -> Result<RemovalPlan> {
         let graph = Graph::read(&self.status, &self.native)?;
-        graph.removal(
-            target,
+        let mut installed = Vec::new();
+        let mut leftovers = Vec::new();
+        let mut seen = HashSet::new();
+        for target in targets {
+            match graph.find(target) {
+                Ok(id) => {
+                    let package = &graph.packages[id];
+                    if !seen.insert((package.name.to_owned(), package.arch.to_owned())) {
+                        return Err(format!("duplicate remove target {target}").into());
+                    }
+                    installed.push(id);
+                }
+                Err(error) if purge => match self.leftover(target)? {
+                    Some(leftover) => {
+                        if self.is_kept(&leftover)? {
+                            return Err(
+                                format!("{} is listed in the keep policy", leftover.key()).into()
+                            );
+                        }
+                        if !seen.insert((leftover.name.clone(), leftover.arch.clone())) {
+                            return Err(format!("duplicate remove target {target}").into());
+                        }
+                        leftovers.push(leftover);
+                    }
+                    None => return Err(error),
+                },
+                Err(error) => return Err(error),
+            }
+        }
+        let mut plan = graph.removal(
+            &installed,
             &self.automatic.split_whitespace().collect(),
             &self.keeps()?,
             &self.native,
             cleanup,
-        )
+        )?;
+        plan.targets.extend(leftovers.iter().cloned());
+        plan.batch.extend(leftovers);
+        Ok(plan)
     }
 
     pub fn autoremove(&self) -> Result<RemovalPlan> {
@@ -689,7 +730,8 @@ mod tests {
         let graph = Graph::read(&text, "amd64")?;
         let automatic = HashSet::from(["lib-leaf", "aa-deep", "lib-shared", "lib-old", "lib-keep"]);
         let keep = HashSet::from(["lib-keep"]);
-        let preview = graph.removal("desktop", &automatic, &keep, "amd64", false)?;
+        let desktop = graph.find("desktop")?;
+        let preview = graph.removal(&[desktop], &automatic, &keep, "amd64", false)?;
         assert_eq!(
             preview
                 .batch
@@ -706,7 +748,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["aa-deep:amd64", "lib-leaf:amd64"]
         );
-        let cleanup = graph.removal("desktop", &automatic, &keep, "amd64", true)?;
+        let cleanup = graph.removal(&[desktop], &automatic, &keep, "amd64", true)?;
         assert_eq!(
             cleanup
                 .batch
@@ -730,7 +772,7 @@ mod tests {
         let automatic = HashSet::from(["lib-leaf", "aa-deep", "lib-old", "lib-shared", "lib-keep"]);
         let keep = HashSet::from(["lib-keep"]);
         let plan = graph.autoremove(&automatic, &keep, "amd64")?;
-        assert!(plan.target.is_none());
+        assert!(plan.targets.is_empty());
         assert!(plan.candidates.is_empty());
         assert!(plan.impacts.is_empty());
         assert_eq!(
@@ -744,12 +786,46 @@ mod tests {
     }
 
     #[test]
+    fn removal_orders_several_targets_before_their_dependencies() -> Result<()> {
+        let text = record("app", "Depends: lib")
+            + &record("lib", "Description: library")
+            + &record("other", "Description: other");
+        let graph = Graph::read(&text, "amd64")?;
+        let app = graph.find("app")?;
+        let lib = graph.find("lib")?;
+        let other = graph.find("other")?;
+        let plan = graph.removal(
+            &[app, other, lib],
+            &HashSet::new(),
+            &HashSet::new(),
+            "amd64",
+            false,
+        )?;
+        assert_eq!(plan.targets.len(), 3);
+        let keys: Vec<_> = plan.batch.iter().map(InstalledPackage::key).collect();
+        assert_eq!(keys.len(), 3);
+        assert!(
+            keys.iter().position(|key| key == "app:amd64")
+                < keys.iter().position(|key| key == "lib:amd64")
+        );
+        assert!(keys.contains(&"other:amd64".to_owned()));
+        Ok(())
+    }
+
+    #[test]
     fn removal_reports_the_surviving_alternative() -> Result<()> {
         let text = record("viewer", "Depends: lib-first | lib-second (>= 2)")
             + &record("lib-first", "Description: first")
             + &record("lib-second", "Description: second");
         let graph = Graph::read(&text, "amd64")?;
-        let plan = graph.removal("lib-first", &HashSet::new(), &HashSet::new(), "amd64", true)?;
+        let lib_first = graph.find("lib-first")?;
+        let plan = graph.removal(
+            &[lib_first],
+            &HashSet::new(),
+            &HashSet::new(),
+            "amd64",
+            true,
+        )?;
         assert_eq!(plan.batch.len(), 1);
         assert!(plan.impacts[0].contains("remaining installed providers: lib-second:amd64"));
         let older = text.replace(
@@ -757,9 +833,10 @@ mod tests {
             "Package: lib-second\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1",
         );
         let graph = Graph::read(&older, "amd64")?;
+        let lib_first = graph.find("lib-first")?;
         let error = graph
             .removal(
-                "lib-first",
+                &[lib_first],
                 &HashSet::new(),
                 &HashSet::new(),
                 "amd64",
@@ -801,26 +878,26 @@ mod tests {
             "Depends: fuc-fixture-first | fuc-fixture-second\n",
         )?;
         run(dpkg(&root).arg("--install").arg(first).arg(viewer))?;
-        assert!(remove("fuc-fixture-first", false, false, Action::Preview, &root).is_err());
+        assert!(remove(&["fuc-fixture-first"], false, false, Action::Preview, &root).is_err());
 
         run(dpkg(&root).arg("--install").arg(second))?;
         for path in ["etc/fuc", "etc/debgraph"] {
             fs::create_dir_all(root.join(path))?;
             let keep = root.join(path).join("keep");
             fs::write(&keep, "fuc-fixture-first # protection survives the rename")?;
-            let error = remove("fuc-fixture-first", false, false, Action::Preview, &root)
+            let error = remove(&["fuc-fixture-first"], false, false, Action::Preview, &root)
                 .expect_err("protected package cannot be removed");
             assert!(error.to_string().contains("listed in the keep policy"));
             fs::remove_file(keep)?;
         }
-        remove("fuc-fixture-first", false, false, Action::Preview, &root)?;
+        remove(&["fuc-fixture-first"], false, false, Action::Preview, &root)?;
         assert!(
             Graph::read(&fs::read_to_string(database.join("status"))?, "amd64")?
                 .find("fuc-fixture-first")
                 .is_ok()
         );
 
-        remove("fuc-fixture-first", false, false, Action::Apply, &root)?;
+        remove(&["fuc-fixture-first"], false, false, Action::Apply, &root)?;
         let status = fs::read_to_string(database.join("status"))?;
         let graph = Graph::read(&status, "amd64")?;
         assert!(graph.find("fuc-fixture-first").is_err());
@@ -885,13 +962,13 @@ mod tests {
         assert!(!root.join("etc/fuc-fixture-library.conf").exists());
         assert!(root.join("etc/fuc-fixture-tool.conf").exists());
 
-        remove("fuc-fixture-tool", false, false, Action::Apply, &root)?;
+        remove(&["fuc-fixture-tool"], false, false, Action::Apply, &root)?;
         assert!(
             Snapshot::read(&root)?
                 .leftover("fuc-fixture-tool")?
                 .is_some()
         );
-        remove("fuc-fixture-tool", false, true, Action::Apply, &root)?;
+        remove(&["fuc-fixture-tool"], false, true, Action::Apply, &root)?;
         let status = fs::read_to_string(database.join("status"))?;
         assert!(!status.contains("Package: fuc-fixture-tool"));
         assert!(!root.join("etc/fuc-fixture-tool.conf").exists());

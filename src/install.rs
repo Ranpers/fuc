@@ -177,8 +177,10 @@ fn execute_stages(
             }
         }
     } else {
-        let requested = &solver.packages[plan.targets[0]];
-        marks.set(&requested.name, &requested.arch, native, false);
+        for &target in &plan.targets {
+            let requested = &solver.packages[target];
+            marks.set(&requested.name, &requested.arch, native, false);
+        }
     }
     marks
         .write(root)
@@ -258,7 +260,7 @@ impl Installation {
                     );
                 }
                 let plan = match request {
-                    Request::Install(package) => solver.solve(package)?,
+                    Request::Install(packages) => solver.solve_many(packages)?,
                     Request::Upgrade(packages) => solver.upgrade(packages)?,
                     Request::FullUpgrade { allow_remove } => solver.full_upgrade(
                         keep_entries(keep.as_deref().unwrap_or_default())?
@@ -296,17 +298,26 @@ impl Installation {
 
     fn print(&self) {
         let Self { solver, plan, .. } = self;
-        if !upgrades_system(self.operation) {
+        if upgrades_system(self.operation) {
+            println!(
+                "Upgrade targets (fuc solver, {} choices tried)",
+                plan.attempts
+            );
+            for &target in &plan.targets {
+                println!(
+                    "  {} [{}]",
+                    solver.packages[target].label(),
+                    plan.reasons[&target]
+                );
+            }
+        } else if plan.targets.len() == 1 {
             println!(
                 "Target: {} (fuc solver, {} dependency choices tried)",
                 solver.packages[plan.targets[0]].label(),
                 plan.attempts
             );
         } else {
-            println!(
-                "Upgrade targets (fuc solver, {} choices tried)",
-                plan.attempts
-            );
+            println!("Targets (fuc solver, {} choices tried)", plan.attempts);
             for &target in &plan.targets {
                 println!(
                     "  {} [{}]",
@@ -466,13 +477,20 @@ fn marks_digest(marks: Option<&str>) -> Result<Option<String>> {
         .transpose()
 }
 
-pub fn install(cache: &Path, request: &str, action: Action<'_>) -> Result<()> {
-    if request.contains('/') || request.ends_with(".deb") {
-        let path = fs::canonicalize(request)?;
+pub fn install(cache: &Path, requests: &[&str], action: Action<'_>) -> Result<()> {
+    let local: Vec<_> = requests
+        .iter()
+        .filter(|request| request.contains('/') || request.ends_with(".deb"))
+        .collect();
+    if !local.is_empty() {
+        if requests.len() != 1 {
+            return Err("a local archive must be the only install target".into());
+        }
+        let path = fs::canonicalize(requests[0])?;
         let path = path.to_str().ok_or("local .deb path must be UTF-8")?;
         return run_transaction(cache, &Request::Local(path), action);
     }
-    run_transaction(cache, &Request::Install(request), action)
+    run_transaction(cache, &Request::Install(requests.to_vec()), action)
 }
 
 pub fn upgrade(cache: &Path, packages: &[&str], action: Action<'_>) -> Result<()> {

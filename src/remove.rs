@@ -10,7 +10,7 @@ use crate::transaction::{FrontendLock, status_versions};
 use crate::{Result, Scratch, root_required, run, sha256_file};
 
 enum Selection<'a> {
-    Package { name: &'a str, cleanup: bool },
+    Package { names: Vec<&'a str>, cleanup: bool },
     Orphans,
 }
 
@@ -44,17 +44,17 @@ impl<'a> Request<'a> {
         );
         let selection = match file.operation {
             Operation::Remove | Operation::Purge => {
-                let package = header(&mut fields, "request")?;
-                split_package(package)?;
+                let requests = header(&mut fields, "requests")?;
+                let names: Vec<_> = requests.split('\t').collect();
+                for name in &names {
+                    split_package(name)?;
+                }
                 let cleanup = match header(&mut fields, "with-new-orphans")? {
                     "yes" => true,
                     "no" => false,
                     _ => return Err("invalid cleanup choice in remove plan".into()),
                 };
-                Selection::Package {
-                    name: package,
-                    cleanup,
-                }
+                Selection::Package { names, cleanup }
             }
             Operation::Autoremove | Operation::AutoremovePurge => Selection::Orphans,
             _ => return Err("expected a remove, purge, or autoremove plan".into()),
@@ -79,29 +79,8 @@ impl<'a> Request<'a> {
             saved.check(&binding, self.operation())?;
         }
         let plan = match &self.selection {
-            Selection::Package { name, cleanup } => {
-                let leftover = if self.purge {
-                    snapshot.leftover(name)?
-                } else {
-                    None
-                };
-                match leftover {
-                    // The package is gone but its configuration files remain.
-                    Some(leftover) => {
-                        if snapshot.is_kept(&leftover)? {
-                            return Err(
-                                format!("{} is listed in the keep policy", leftover.key()).into()
-                            );
-                        }
-                        RemovalPlan {
-                            target: Some(leftover.clone()),
-                            batch: vec![leftover],
-                            candidates: Vec::new(),
-                            impacts: Vec::new(),
-                        }
-                    }
-                    None => snapshot.removal(name, *cleanup)?,
-                }
+            Selection::Package { names, cleanup } => {
+                snapshot.removal(names, *cleanup, self.purge)?
             }
             Selection::Orphans => snapshot.autoremove()?,
         };
@@ -110,10 +89,11 @@ impl<'a> Request<'a> {
             Selection::Orphans => false,
         };
         let mut document = format!("{}\n", self.operation().format());
-        if let Selection::Package { name, cleanup } = &self.selection {
+        if let Selection::Package { names, cleanup } = &self.selection {
             writeln!(
                 &mut document,
-                "request\t{name}\nwith-new-orphans\t{}",
+                "requests\t{}\nwith-new-orphans\t{}",
+                names.join("\t"),
                 if *cleanup { "yes" } else { "no" }
             )?;
         }
@@ -125,9 +105,9 @@ impl<'a> Request<'a> {
         writeln!(&mut document, "stage\t1")?;
         for package in &plan.batch {
             let reason = if plan
-                .target
-                .as_ref()
-                .is_some_and(|target| target.key() == package.key())
+                .targets
+                .iter()
+                .any(|target| target.key() == package.key())
             {
                 "explicit request"
             } else if matches!(&self.selection, Selection::Orphans) {
@@ -327,17 +307,22 @@ impl Removal {
 }
 
 pub fn remove(
-    package: &str,
+    packages: &[&str],
     cleanup: bool,
     purge: bool,
     action: Action<'_>,
     root: &Path,
 ) -> Result<()> {
-    split_package(package)?;
+    if packages.is_empty() {
+        return Err("remove requires one or more package names".into());
+    }
+    for package in packages {
+        split_package(package)?;
+    }
     transact(
         &Request {
             selection: Selection::Package {
-                name: package,
+                names: packages.to_vec(),
                 cleanup,
             },
             purge,
@@ -400,34 +385,39 @@ pub fn apply(file: &PlanFile, root: &Path) -> Result<()> {
     removal.execute_locked(root, &scratch.path)
 }
 
-pub fn dispatch(package: &str, mut options: &[&str], root: &Path) -> Result<()> {
+pub fn dispatch(mut arguments: &[&str], root: &Path) -> Result<()> {
+    let mut packages = Vec::new();
     let mut action = Action::Preview;
     let mut cleanup = false;
     let mut purge = false;
     let mut preview = false;
-    while let Some((option, rest)) = options.split_first() {
-        options = rest;
-        match *option {
+    while let Some((argument, rest)) = arguments.split_first() {
+        arguments = rest;
+        match *argument {
             "--plan" if !preview && matches!(action, Action::Preview | Action::Save(_)) => {
                 preview = true
             }
             "--with-new-orphans" if !cleanup => cleanup = true,
             "--purge" if !purge => purge = true,
             "--plan-out" if matches!(action, Action::Preview) => {
-                let (file, rest) = options
+                let (file, rest) = arguments
                     .split_first()
-                    .ok_or("missing file after --plan-out")?;
+                    .filter(|(file, _)| !file.starts_with("--"))
+                    .ok_or("--plan-out requires a path")?;
                 action = Action::Save(Path::new(file));
-                options = rest;
+                arguments = rest;
             }
             "--apply" if !preview && matches!(action, Action::Preview) => action = Action::Apply,
-            _ => return Err(format!("invalid or repeated remove option: {option}").into()),
+            _ if argument.starts_with("--") => {
+                return Err(format!("invalid or repeated remove option: {argument}").into());
+            }
+            _ => packages.push(*argument),
         }
     }
     if matches!(action, Action::Apply) {
         root_required()?;
     }
-    remove(package, cleanup, purge, action, root)
+    remove(&packages, cleanup, purge, action, root)
 }
 
 pub fn dispatch_autoremove(mut options: &[&str], root: &Path) -> Result<()> {

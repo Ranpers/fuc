@@ -195,7 +195,7 @@ struct Issue {
     removals: Vec<PackageId>,
 }
 
-struct UpgradeTarget {
+struct Target {
     slot: usize,
     versions: Vec<PackageId>,
 }
@@ -774,9 +774,7 @@ impl Solver {
         Ok(Outcome::Blocked(reason))
     }
 
-    pub fn solve(&mut self, request: &str) -> Result<Plan> {
-        self.prepare();
-        self.attempts = 0;
+    fn install_target(&self, request: &str) -> Result<Target> {
         let (target, version) = request
             .split_once('=')
             .map_or((request, None), |(target, version)| (target, Some(version)));
@@ -787,7 +785,7 @@ impl Solver {
         let arch = arch.unwrap_or(&self.native);
         let key = (name.to_owned(), self.effective_arch(arch).to_owned());
         let slot = self.slot_ids.get(&key).copied().ok_or_else(|| format!("{target} has no real package in the installed state or supported repository indexes"))?;
-        let targets: Vec<_> = self.slots[slot]
+        let versions: Vec<_> = self.slots[slot]
             .versions
             .iter()
             .copied()
@@ -801,31 +799,79 @@ impl Solver {
                     && version.is_none_or(|wanted| version_cmp(&package.version, wanted).is_eq())
             })
             .collect();
-        if targets.is_empty() {
+        if versions.is_empty() {
             return Err(format!(
                 "no eligible version of {request}: check pin priorities, package hold, architecture and downgrade policy"
             )
             .into());
         }
-        let mut last = None;
-        for id in targets {
-            let mut selection = Selection::new(&self.slots);
-            selection.choose(slot, id, "explicit request");
-            let stages = match self.satisfy(&mut selection, 1)? {
-                Outcome::Planned(stages) => stages,
-                Outcome::Limited(reason) => return Err(reason.into()),
-                Outcome::Blocked(conflict) => {
-                    last = Some(conflict);
-                    continue;
-                }
-            };
-            return Ok(self.plan(&selection, vec![id], stages));
+        Ok(Target { slot, versions })
+    }
+
+    #[cfg(test)]
+    pub fn solve(&mut self, request: &str) -> Result<Plan> {
+        self.solve_many(&[request])
+    }
+
+    pub fn solve_many(&mut self, requests: &[&str]) -> Result<Plan> {
+        if requests.is_empty() || requests.len() > MAX_DECISIONS {
+            return Err(format!("install requires 1 to {MAX_DECISIONS} package targets").into());
         }
-        Err(format!(
-            "no install plan for {request}: {}",
-            last.unwrap_or_default()
-        )
-        .into())
+        self.prepare();
+        self.attempts = 0;
+        let mut slots = HashSet::new();
+        let mut targets = Vec::with_capacity(requests.len());
+        for &request in requests {
+            let target = self.install_target(request)?;
+            if !slots.insert(target.slot) {
+                return Err(format!("duplicate install target {request}").into());
+            }
+            targets.push(target);
+        }
+        let mut selection = Selection::new(&self.slots);
+        let stages = match self.choose_installs(&targets, &mut selection, 0)? {
+            Outcome::Planned(stages) => stages,
+            Outcome::Limited(reason) => return Err(reason.into()),
+            Outcome::Blocked(reason) => {
+                return Err(
+                    format!("no install plan for {}: {reason}", requests.join(", ")).into(),
+                );
+            }
+        };
+        let selected = targets
+            .iter()
+            .map(|target| selection.selected[target.slot].expect("install target was selected"))
+            .collect();
+        Ok(self.plan(&selection, selected, stages))
+    }
+
+    fn choose_installs(
+        &mut self,
+        targets: &[Target],
+        selection: &mut Selection,
+        depth: usize,
+    ) -> Result<Outcome> {
+        let Some((target, rest)) = targets.split_first() else {
+            return self.satisfy(selection, depth);
+        };
+        let mut last = String::new();
+        for &id in &target.versions {
+            self.attempts += 1;
+            if self.attempts > MAX_ATTEMPTS {
+                return Ok(Outcome::Limited(format!(
+                    "install resolution exceeded the search limit while selecting {}",
+                    self.packages[id].label()
+                )));
+            }
+            let previous = selection.choose(target.slot, id, "explicit request");
+            match self.choose_installs(rest, selection, depth + 1)? {
+                planned @ Outcome::Planned(_) => return Ok(planned),
+                Outcome::Blocked(reason) => last = reason,
+                limited @ Outcome::Limited(_) => return Ok(limited),
+            }
+            selection.undo(target.slot, previous);
+        }
+        Ok(Outcome::Blocked(last))
     }
 
     fn plan(&self, selection: &Selection, targets: Vec<PackageId>, schedule: Schedule) -> Plan {
@@ -845,7 +891,7 @@ impl Solver {
         }
     }
 
-    fn upgrade_target(&self, request: &str) -> Result<UpgradeTarget> {
+    fn upgrade_target(&self, request: &str) -> Result<Target> {
         let (name, arch) = split_package(request)?;
         let key = (
             name.to_owned(),
@@ -877,7 +923,7 @@ impl Solver {
             .filter(|&id| self.preferred_change(slot, installed_id, id))
             .collect();
         if newer.is_empty() {
-            return Ok(UpgradeTarget {
+            return Ok(Target {
                 slot,
                 versions: vec![installed_id],
             });
@@ -893,12 +939,12 @@ impl Solver {
             )
             .into());
         }
-        Ok(UpgradeTarget { slot, versions })
+        Ok(Target { slot, versions })
     }
 
     fn choose_upgrades(
         &mut self,
-        targets: &[UpgradeTarget],
+        targets: &[Target],
         selection: &mut Selection,
         depth: usize,
     ) -> Result<Outcome> {
@@ -1003,7 +1049,7 @@ impl Solver {
             if preferred.is_empty() {
                 kept_back.push(installed);
             } else {
-                candidates.push(UpgradeTarget {
+                candidates.push(Target {
                     slot,
                     versions: preferred,
                 });
@@ -1593,6 +1639,42 @@ mod tests {
             [["dd-provider:amd64=2", "aa-app:amd64=1"]]
         );
         assert!(plan.attempts >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn installs_several_targets_with_shared_dependencies() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index = available("aa-one", "1", "Depends: aa-shared (>= 1)")
+            + &available("aa-two", "1", "Depends: aa-shared")
+            + &available("aa-shared", "2", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve_many(&["aa-one", "aa-two"])?;
+        assert_eq!(plan.targets.len(), 2);
+        let mut stages = names(&solver, &plan);
+        assert_eq!(stages.len(), 1);
+        stages[0].sort();
+        assert_eq!(
+            stages,
+            [["aa-one:amd64=1", "aa-shared:amd64=2", "aa-two:amd64=1"]]
+        );
+        assert!(solver.solve_many(&["aa-one", "aa-one:amd64"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_several_targets_that_need_different_versions() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index = available("aa-one", "1", "Depends: aa-lib (= 1)")
+            + &available("aa-two", "1", "Depends: aa-lib (= 2)")
+            + &available("aa-lib", "1", "")
+            + &available("aa-lib", "2", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let error = solver
+            .solve_many(&["aa-one", "aa-two"])
+            .err()
+            .expect("conflicting versions must be rejected");
+        assert!(error.to_string().contains("aa-lib"));
         Ok(())
     }
 

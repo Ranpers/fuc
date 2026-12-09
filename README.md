@@ -23,7 +23,7 @@ Use `fuc --help` for the command list. Run `fuc download jq` to fetch a verified
 
 ## Review and apply changes
 
-Install, upgrade, and remove commands preview changes by default. A saved plan records the package versions, why they were selected, and the order in which they will be applied.
+Install, upgrade, and remove commands preview changes by default. A saved plan records the package versions, why they were selected, and the order in which they will be applied. Install and remove accept several packages at once, such as `fuc install jq curl` or `fuc remove jq curl --purge`; the solver resolves the listed packages jointly.
 
 ```sh
 fuc install jq --plan-out jq.plan

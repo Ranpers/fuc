@@ -44,11 +44,11 @@ Usage: fuc [--cache DIR] COMMAND
   policy PACKAGE                 Show available versions and pin priorities
   download PACKAGE[=VERSION] [DIR]
                                  Download and verify a .deb
-  install PACKAGE[=VERSION]      Resolve dependencies and preview an installation
+  install PACKAGE...            Resolve dependencies and preview an installation
   install ./FILE.deb             Preview installation of a local Debian archive
-  install PACKAGE --plan-out FILE
+  install PACKAGE... --plan-out FILE
                                  Save the verified installation plan
-  install PACKAGE --apply       Apply the generated plan with dpkg
+  install PACKAGE... --apply    Apply the generated plan with dpkg
   upgrade PACKAGE... [--plan-out FILE | --apply]
                                  Plan a joint upgrade of installed packages
   upgrade                        Plan upgrades for all installed packages without removals
@@ -64,9 +64,9 @@ Usage: fuc [--cache DIR] COMMAND
                                  Resume configuration of unpacked packages
   why PACKAGE                    Show installed reverse dependencies
   orphans                        List automatically installed packages that are no longer required
-  remove PACKAGE [--purge] [--plan-out FILE | --apply]
+  remove PACKAGE... [--purge] [--plan-out FILE | --apply]
                                  Preview, save, or apply a removal
-  remove PACKAGE [--purge] --with-new-orphans
+  remove PACKAGE... [--purge] --with-new-orphans
                                  Include newly orphaned packages in the plan
   autoremove [--purge] [--plan-out FILE | --apply]
                                  Remove all packages that are no longer required
@@ -228,16 +228,12 @@ fn dispatch() -> Result<()> {
         ["policy", package] => query::package_policy(&cache()?, package)?,
         ["download", package] => repo::download(&cache()?, package, Path::new("."))?,
         ["download", package, output] => repo::download(&cache()?, package, Path::new(output))?,
-        ["install", package] | ["install", package, "--plan"] => {
-            install::install(&cache()?, package, Action::Preview)?
-        }
-        ["install", package, "--plan-out", file]
-        | ["install", package, "--plan", "--plan-out", file] => {
-            install::install(&cache()?, package, Action::Save(Path::new(file)))?
-        }
-        ["install", package, "--apply"] => {
-            root_required()?;
-            install::install(&cache()?, package, Action::Apply)?;
+        ["install", arguments @ ..] => {
+            let (packages, action) = install_options(arguments)?;
+            if matches!(action, Action::Apply) {
+                root_required()?;
+            }
+            install::install(&cache()?, &packages, action)?;
         }
         ["upgradable"] | ["upgrade", "--scan"] => query::upgradable(&cache()?)?,
         ["full-upgrade" | "dist-upgrade", options @ ..] => {
@@ -324,7 +320,7 @@ fn dispatch() -> Result<()> {
         }
         ["mark", mode, packages @ ..] => marks::dispatch(mode, packages, root)?,
         ["orphans"] => system::query(None, root)?,
-        ["remove", package, options @ ..] => remove::dispatch(package, options, root)?,
+        ["remove", arguments @ ..] => remove::dispatch(arguments, root)?,
         ["autoremove", options @ ..] => remove::dispatch_autoremove(options, root)?,
         _ => return Err("invalid command; run fuc --help".into()),
     }
@@ -357,6 +353,39 @@ fn full_upgrade_options<'a>(mut args: &'a [&str]) -> Result<(bool, Action<'a>)> 
         }
     }
     Ok((allow_remove, action))
+}
+
+fn install_options<'a>(mut arguments: &'a [&str]) -> Result<(Vec<&'a str>, Action<'a>)> {
+    let mut packages = Vec::new();
+    let mut action = Action::Preview;
+    let mut explicit_preview = false;
+    while let Some((argument, rest)) = arguments.split_first() {
+        arguments = rest;
+        match *argument {
+            "--plan" if !explicit_preview && !matches!(action, Action::Apply) => {
+                explicit_preview = true
+            }
+            "--apply" if !explicit_preview && matches!(action, Action::Preview) => {
+                action = Action::Apply
+            }
+            "--plan-out" if matches!(action, Action::Preview) => {
+                let (file, rest) = arguments
+                    .split_first()
+                    .filter(|(file, _)| !file.starts_with("--"))
+                    .ok_or("--plan-out requires a path")?;
+                arguments = rest;
+                action = Action::Save(Path::new(file));
+            }
+            _ if argument.starts_with("--") => {
+                return Err(format!("invalid install option: {argument}").into());
+            }
+            _ => packages.push(*argument),
+        }
+    }
+    if packages.is_empty() {
+        return Err("install requires one or more package names".into());
+    }
+    Ok((packages, action))
 }
 
 fn main() -> ExitCode {

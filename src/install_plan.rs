@@ -7,7 +7,7 @@ use crate::plan_file::{Operation, PlanFile, check_size, digest, header};
 use crate::solver::{Plan, Solver};
 
 pub enum Request<'a> {
-    Install(&'a str),
+    Install(Vec<&'a str>),
     Local(&'a str),
     Upgrade(Vec<&'a str>),
     FullUpgrade { allow_remove: bool },
@@ -25,7 +25,15 @@ impl Request<'_> {
 
     pub fn check(&self) -> Result<()> {
         match self {
-            Self::Install(request) => check_install_request(request),
+            Self::Install(packages) => {
+                if packages.is_empty() {
+                    return Err("install requires one or more package names".into());
+                }
+                for package in packages {
+                    check_install_request(package)?;
+                }
+                Ok(())
+            }
             Self::Local(path) => {
                 if !Path::new(path).is_absolute() || path.chars().any(char::is_control) {
                     return Err(
@@ -126,7 +134,9 @@ impl<'a> SavedPlan<'a> {
     pub fn parse(document: &'a PlanFile) -> Result<Self> {
         let mut lines = document.fields();
         let request = match document.operation {
-            Operation::Install => Request::Install(header(&mut lines, "request")?),
+            Operation::Install => {
+                Request::Install(header(&mut lines, "requests")?.split('\t').collect())
+            }
             Operation::LocalInstall => Request::Local(header(&mut lines, "path")?),
             Operation::Upgrade => {
                 Request::Upgrade(header(&mut lines, "requests")?.split('\t').collect())
@@ -204,7 +214,9 @@ pub fn render(
 ) -> Result<String> {
     let mut document = request.operation().format().to_owned();
     match request {
-        Request::Install(package) => writeln!(&mut document, "\nrequest\t{package}")?,
+        Request::Install(packages) => {
+            writeln!(&mut document, "\nrequests\t{}", packages.join("\t"))?
+        }
         Request::Local(path) => writeln!(&mut document, "\npath\t{path}")?,
         Request::Upgrade(packages) => {
             writeln!(&mut document, "\nrequests\t{}", packages.join("\t"))?
@@ -285,7 +297,7 @@ mod tests {
         let path = dir.path.join("install.plan");
         let format = Operation::Install.format();
         let document = format!(
-            "{format}\nrequest\tjq\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
+            "{format}\nrequests\tjq\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
             "a".repeat(64),
             "b".repeat(64)
         );
@@ -293,7 +305,7 @@ mod tests {
         assert!(save(&path, "replacement").is_err());
         let file = PlanFile::read(&path)?;
         let saved = SavedPlan::parse(&file)?;
-        assert!(matches!(saved.request, Request::Install("jq")));
+        assert!(matches!(&saved.request, Request::Install(names) if names.as_slice() == ["jq"]));
         assert!(
             saved
                 .verify_document(&document.replace("jq:amd64=1", "jq:amd64=2"))
