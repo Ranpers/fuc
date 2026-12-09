@@ -221,6 +221,7 @@ impl Installation {
         let mut solver = Solver::with_policy(&binding.native, &status, &policy)?;
         solver.set_recommends(request.recommends());
         solver.set_reinstall(request.reinstall());
+        solver.set_phased(request.phased());
         let plan = match request {
             Request::Local { path, .. } => {
                 let local = work.join("input.deb");
@@ -488,6 +489,7 @@ pub fn install(
     requests: &[&str],
     recommends: bool,
     reinstall: bool,
+    phased: crate::phased::Policy,
     action: Action<'_>,
 ) -> Result<()> {
     let local: Vec<_> = requests
@@ -500,7 +502,15 @@ pub fn install(
         }
         let path = fs::canonicalize(requests[0])?;
         let path = path.to_str().ok_or("local .deb path must be UTF-8")?;
-        return run_transaction(cache, &Request::Local { path, recommends }, action);
+        return run_transaction(
+            cache,
+            &Request::Local {
+                path,
+                recommends,
+                phased,
+            },
+            action,
+        );
     }
     run_transaction(
         cache,
@@ -508,6 +518,7 @@ pub fn install(
             packages: requests.to_vec(),
             recommends,
             reinstall,
+            phased,
         },
         action,
     )
@@ -517,6 +528,7 @@ pub fn upgrade(
     cache: &Path,
     packages: &[&str],
     recommends: bool,
+    phased: crate::phased::Policy,
     action: Action<'_>,
 ) -> Result<()> {
     run_transaction(
@@ -524,6 +536,7 @@ pub fn upgrade(
         &Request::Upgrade {
             packages: packages.to_vec(),
             recommends,
+            phased,
         },
         action,
     )
@@ -533,6 +546,7 @@ pub fn full_upgrade(
     cache: &Path,
     allow_remove: bool,
     recommends: bool,
+    phased: crate::phased::Policy,
     action: Action<'_>,
 ) -> Result<()> {
     run_transaction(
@@ -540,6 +554,7 @@ pub fn full_upgrade(
         &Request::FullUpgrade {
             allow_remove,
             recommends,
+            phased,
         },
         action,
     )

@@ -147,6 +147,7 @@ pub struct Solver {
     attempts: usize,
     install_recommends: bool,
     reinstall: bool,
+    phased_policy: crate::phased::Policy,
     machine_id: Option<String>,
     system_keep: Option<HashSet<String>>,
     repair_reserved: Option<HashSet<String>>,
@@ -280,6 +281,7 @@ impl Solver {
             attempts: 0,
             install_recommends: true,
             reinstall: false,
+            phased_policy: crate::phased::Policy::default(),
             machine_id: crate::phased::machine_id(),
             system_keep: None,
             repair_reserved: None,
@@ -344,6 +346,11 @@ impl Solver {
     /// Reinstall the installed version instead of upgrading it.
     pub fn set_reinstall(&mut self, enabled: bool) {
         self.reinstall = enabled;
+    }
+
+    /// Force or suppress phased updates for this transaction.
+    pub fn set_phased(&mut self, policy: crate::phased::Policy) {
+        self.phased_policy = policy;
     }
 
     #[cfg(test)]
@@ -508,9 +515,6 @@ impl Solver {
             });
         }
         self.phased = vec![false; self.packages.len()];
-        let Some(machine) = &self.machine_id else {
-            return;
-        };
         for (id, package) in self.packages.iter().enumerate() {
             let Some(percentage) = package.phased_percentage else {
                 continue;
@@ -519,12 +523,16 @@ impl Solver {
             if package.archive.is_none() || self.slots[package.slot].installed.is_none() {
                 continue;
             }
-            self.phased[id] = crate::phased::deferred(
-                Some(machine),
-                &package.source,
-                &package.version,
-                percentage,
-            );
+            self.phased[id] = match self.phased_policy {
+                crate::phased::Policy::Always => false,
+                crate::phased::Policy::Never => percentage < 100,
+                crate::phased::Policy::Auto => crate::phased::deferred(
+                    self.machine_id.as_deref(),
+                    &package.source,
+                    &package.version,
+                    percentage,
+                ),
+            };
         }
     }
 
@@ -1941,6 +1949,49 @@ mod tests {
             })
             .collect();
         assert_eq!(archives, ["aa-missing"]);
+        Ok(())
+    }
+
+    #[test]
+    fn phased_policy_overrides_the_machine_selection() -> Result<()> {
+        let status = installed("aa-live", "").replace("Version: 1", "Version: 2");
+        let machine = "0123456789abcdef0123456789abcdef";
+        let percentage = crate::phased::bucket(&format!("aa-live-3-{machine}"));
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(machine));
+        solver.add_index(
+            &phased_available("aa-live", "3", percentage),
+            "trixie",
+            MIRROR,
+        )?;
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert!(plan.stages.is_empty());
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(machine));
+        solver.add_index(
+            &phased_available("aa-live", "3", percentage),
+            "trixie",
+            MIRROR,
+        )?;
+        solver.set_phased(crate::phased::Policy::Always);
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert_eq!(names(&solver, &plan), [["aa-live:amd64=3"]]);
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(machine));
+        solver.add_index(&phased_available("aa-live", "3", 50), "trixie", MIRROR)?;
+        solver.set_phased(crate::phased::Policy::Never);
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert!(plan.stages.is_empty());
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(machine));
+        solver.add_index(&phased_available("aa-live", "3", 100), "trixie", MIRROR)?;
+        solver.set_phased(crate::phased::Policy::Never);
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert_eq!(names(&solver, &plan), [["aa-live:amd64=3"]]);
         Ok(())
     }
 

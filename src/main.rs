@@ -57,7 +57,7 @@ const HELP: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "
 
-Usage: fuc [--cache DIR] [--no-install-recommends] COMMAND
+Usage: fuc [--cache DIR] [--no-install-recommends] [--phased MODE] COMMAND
 
   update                         Fetch and verify configured package indexes
   search PREFIX                  List up to 100 packages with names matching PREFIX
@@ -97,6 +97,7 @@ Usage: fuc [--cache DIR] [--no-install-recommends] COMMAND
 Options:
   --cache DIR                    Use DIR for the package cache
   --no-install-recommends        Do not install recommended packages
+  --phased MODE                  auto (default), always, or never defer phased updates
 
 Packages listed in /etc/fuc/keep are protected from removal.
 Repository and pin configuration is read from /etc/fuc.
@@ -229,6 +230,7 @@ fn dispatch() -> Result<()> {
     let mut arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
     let mut cache: Option<PathBuf> = None;
     let mut recommends = true;
+    let mut phased = phased::Policy::default();
     loop {
         match arguments.as_slice() {
             ["--cache", path, rest @ ..] if cache.is_none() => {
@@ -237,6 +239,11 @@ fn dispatch() -> Result<()> {
             }
             ["--no-install-recommends", rest @ ..] if recommends => {
                 recommends = false;
+                arguments = rest.to_vec();
+            }
+            ["--phased", mode, rest @ ..] => {
+                phased = phased::Policy::parse(mode)
+                    .ok_or_else(|| format!("invalid --phased value: {mode}"))?;
                 arguments = rest.to_vec();
             }
             _ => break,
@@ -271,7 +278,7 @@ fn dispatch() -> Result<()> {
             if matches!(action, Action::Apply) {
                 root_required()?;
             }
-            install::install(&cache()?, &packages, recommends, reinstall, action)?;
+            install::install(&cache()?, &packages, recommends, reinstall, phased, action)?;
         }
         ["upgradable"] | ["upgrade", "--scan"] => query::upgradable(&cache()?)?,
         ["full-upgrade" | "dist-upgrade", options @ ..] => {
@@ -279,7 +286,7 @@ fn dispatch() -> Result<()> {
             if matches!(action, Action::Apply) {
                 root_required()?;
             }
-            install::full_upgrade(&cache()?, allow_remove, recommends, action)?;
+            install::full_upgrade(&cache()?, allow_remove, recommends, phased, action)?;
         }
         ["upgrade", packages @ .., "--plan", "--plan-out", file]
         | ["upgrade", packages @ .., "--plan-out", file]
@@ -287,24 +294,24 @@ fn dispatch() -> Result<()> {
         {
             let action = Action::Save(Path::new(file));
             if packages.is_empty() {
-                install::full_upgrade(&cache()?, false, recommends, action)?;
+                install::full_upgrade(&cache()?, false, recommends, phased, action)?;
             } else {
-                install::upgrade(&cache()?, packages, recommends, action)?;
+                install::upgrade(&cache()?, packages, recommends, phased, action)?;
             }
         }
         ["upgrade", packages @ .., "--apply"] => {
             root_required()?;
             if packages.is_empty() {
-                install::full_upgrade(&cache()?, false, recommends, Action::Apply)?;
+                install::full_upgrade(&cache()?, false, recommends, phased, Action::Apply)?;
             } else {
-                install::upgrade(&cache()?, packages, recommends, Action::Apply)?;
+                install::upgrade(&cache()?, packages, recommends, phased, Action::Apply)?;
             }
         }
         ["upgrade", packages @ .., "--plan"] | ["upgrade", packages @ ..] => {
             if packages.is_empty() {
-                install::full_upgrade(&cache()?, false, recommends, Action::Preview)?;
+                install::full_upgrade(&cache()?, false, recommends, phased, Action::Preview)?;
             } else {
-                install::upgrade(&cache()?, packages, recommends, Action::Preview)?;
+                install::upgrade(&cache()?, packages, recommends, phased, Action::Preview)?;
             }
         }
         ["apply", file] => {

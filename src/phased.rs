@@ -6,6 +6,37 @@
 //! from a stable 64-bit hash instead, so the deferred set is stable on one
 //! machine and differs from APT's selection.
 
+/// How to treat phased updates for one transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Policy {
+    /// Defer updates this machine has not reached yet.
+    #[default]
+    Auto,
+    /// Install every update now, ignoring the published percentage.
+    Always,
+    /// Hold every version that carries a percentage below 100.
+    Never,
+}
+
+impl Policy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
 /// Deterministic value in `0..=99` for one source version on one machine.
 pub fn bucket(seed: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -18,6 +49,13 @@ pub fn bucket(seed: &str) -> u64 {
 
 /// Machine identity used for phasing; absent when phasing must not be applied.
 pub fn machine_id() -> Option<String> {
+    if let Some(machine) = std::env::var_os("FUC_MACHINE_ID") {
+        let machine = machine.to_string_lossy();
+        let machine = machine.trim();
+        if !machine.is_empty() {
+            return Some(machine.to_owned());
+        }
+    }
     if std::env::var_os("SOURCE_DATE_EPOCH").is_some() {
         return None;
     }

@@ -11,18 +11,22 @@ pub enum Request<'a> {
         packages: Vec<&'a str>,
         recommends: bool,
         reinstall: bool,
+        phased: crate::phased::Policy,
     },
     Local {
         path: &'a str,
         recommends: bool,
+        phased: crate::phased::Policy,
     },
     Upgrade {
         packages: Vec<&'a str>,
         recommends: bool,
+        phased: crate::phased::Policy,
     },
     FullUpgrade {
         allow_remove: bool,
         recommends: bool,
+        phased: crate::phased::Policy,
     },
 }
 
@@ -49,6 +53,15 @@ impl Request<'_> {
         match self {
             Self::Install { reinstall, .. } => *reinstall,
             _ => false,
+        }
+    }
+
+    pub fn phased(&self) -> crate::phased::Policy {
+        match self {
+            Self::Install { phased, .. }
+            | Self::Local { phased, .. }
+            | Self::Upgrade { phased, .. }
+            | Self::FullUpgrade { phased, .. } => *phased,
         }
     }
 
@@ -163,6 +176,11 @@ fn recommends<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<bool> {
     choice(lines, "recommends")
 }
 
+fn phased_choice<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<crate::phased::Policy> {
+    crate::phased::Policy::parse(header(lines, "phased")?)
+        .ok_or_else(|| "invalid phased choice in plan".into())
+}
+
 fn choice<'a>(lines: &mut impl Iterator<Item = &'a str>, key: &str) -> Result<bool> {
     match header(lines, key)? {
         "yes" => Ok(true),
@@ -179,14 +197,17 @@ impl<'a> SavedPlan<'a> {
                 packages: header(&mut lines, "requests")?.split('\t').collect(),
                 recommends: recommends(&mut lines)?,
                 reinstall: choice(&mut lines, "reinstall")?,
+                phased: phased_choice(&mut lines)?,
             },
             Operation::LocalInstall => Request::Local {
                 path: header(&mut lines, "path")?,
                 recommends: recommends(&mut lines)?,
+                phased: phased_choice(&mut lines)?,
             },
             Operation::Upgrade => Request::Upgrade {
                 packages: header(&mut lines, "requests")?.split('\t').collect(),
                 recommends: recommends(&mut lines)?,
+                phased: phased_choice(&mut lines)?,
             },
             Operation::FullUpgrade => Request::FullUpgrade {
                 allow_remove: match header(&mut lines, "mode")? {
@@ -195,6 +216,7 @@ impl<'a> SavedPlan<'a> {
                     _ => return Err("invalid full-upgrade removal mode".into()),
                 },
                 recommends: recommends(&mut lines)?,
+                phased: phased_choice(&mut lines)?,
             },
             Operation::Remove
             | Operation::Purge
@@ -290,6 +312,7 @@ pub fn render(
             if request.reinstall() { "yes" } else { "no" }
         )?;
     }
+    writeln!(&mut document, "phased\t{}", request.phased().as_str())?;
     writeln!(
         &mut document,
         "architecture\t{}\nstatus-sha256\t{}\nindexes-sha256\t{}",
@@ -364,7 +387,7 @@ mod tests {
         let path = dir.path.join("install.plan");
         let format = Operation::Install.format();
         let document = format!(
-            "{format}\nrequests\tjq\nrecommends\tyes\nreinstall\tno\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
+            "{format}\nrequests\tjq\nrecommends\tyes\nreinstall\tno\nphased\tauto\narchitecture\tamd64\nstatus-sha256\t{}\nindexes-sha256\t{}\ntarget\tjq:amd64=1\n",
             "a".repeat(64),
             "b".repeat(64)
         );
