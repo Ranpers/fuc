@@ -757,7 +757,7 @@ pub fn update(cache: &Path) -> Result<()> {
         match read_bundle(cache, &work.path, &arch, &sources, &watermark, None) {
             Ok(bundle) => Some(bundle),
             Err(error) => {
-                eprintln!("Rebuilding the cache from authenticated remote metadata: {error}");
+                errln!("Rebuilding the cache from authenticated remote metadata: {error}");
                 None
             }
         }
@@ -855,10 +855,11 @@ pub fn update(cache: &Path) -> Result<()> {
             );
         }
         for source in &sources.entries {
-            println!(
+            outln!(
                 "Verified {} {} (metadata unchanged)",
-                source.uri, source.suite
-            );
+                source.uri,
+                source.suite
+            )?;
         }
         watermark.store()?;
         return Ok(());
@@ -949,10 +950,10 @@ pub fn update(cache: &Path) -> Result<()> {
             }
             cursor += 1;
         }
-        println!(
+        outln!(
             "Verified {} {suite} ({arch} and architecture-independent packages, {reused} reused, {downloaded} downloaded)",
             source.uri
-        );
+        )?;
     }
     if Sources::load(&arch)?.trust()? != configuration {
         return Err(
@@ -1145,14 +1146,16 @@ pub fn download(cache: &Path, target: &str, output_dir: &Path) -> Result<()> {
     })?;
     let filename = selected.archive.filename();
     let local = selected.archive.stage(&work.path)?;
-    println!(
+    outln!(
         "Verified {name}:{} {} [{}]",
-        selected.arch, selected.version, selected.archive.suite
-    );
+        selected.arch,
+        selected.version,
+        selected.archive.suite
+    )?;
     let output = output_dir.join(filename);
     File::open(&local)?.sync_all()?;
     fs::hard_link(local, &output)?;
-    println!("{}", output.display());
+    outln!("{}", output.display())?;
     Ok(())
 }
 

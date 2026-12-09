@@ -266,7 +266,7 @@ pub fn search(cache: &Path, prefix: &str) -> Result<()> {
         })
         .take(100)
     {
-        println!("{}:{} {} [{}]", row.name, row.arch, row.version, row.suite);
+        outln!("{}:{} {} [{}]", row.name, row.arch, row.version, row.suite)?;
     }
     Ok(())
 }
@@ -278,23 +278,27 @@ pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
     let policy = Policy::load()?;
     let body = load(cache, &native, &policy)?;
     let relevant = |arch: &str| arch_matches(&native, requested_arch, arch);
-    println!("{target}");
+    outln!("{target}")?;
     for record in crate::control::records_named(&status, name) {
         let arch = field(&record, "Architecture")?;
         if relevant(arch) && field(&record, "Status")?.ends_with(" ok installed") {
-            println!("Installed: {}", field(&record, "Version")?);
+            outln!("Installed: {}", field(&record, "Version")?)?;
         }
     }
-    println!("VERSION\tARCHITECTURE\tPRIORITY\tSUITE\tREPOSITORY");
+    outln!("VERSION\tARCHITECTURE\tPRIORITY\tSUITE\tREPOSITORY")?;
     for row in rows(&body)
         .skip_while(|row| row.name < name)
         .take_while(|row| row.name == name)
     {
         if relevant(row.arch) {
-            println!(
+            outln!(
                 "{}\t{}\t{}\t{}\t{}",
-                row.version, row.arch, row.priority, row.suite, row.repository
-            );
+                row.version,
+                row.arch,
+                row.priority,
+                row.suite,
+                row.repository
+            )?;
         }
     }
     Ok(())
@@ -326,10 +330,11 @@ fn relationships(record: &crate::control::Record<'_>) -> Vec<(&'static str, Stri
     result
 }
 
-fn print_relationships(relationships: &[(&str, String)]) {
+fn print_relationships(relationships: &[(&str, String)]) -> Result<()> {
     for (field, group) in relationships {
-        println!("  {field}: {group}");
+        outln!("  {field}: {group}")?;
     }
+    Ok(())
 }
 
 /// Prints the relationships of an installed package, or of the best available
@@ -352,8 +357,8 @@ pub fn depends(cache: &Path, target: &str) -> Result<()> {
             continue;
         }
         let version = record.get("Version").copied().unwrap_or_default();
-        println!("{name}:{record_arch}={version} [installed]");
-        print_relationships(&relationships(&record));
+        outln!("{name}:{record_arch}={version} [installed]")?;
+        print_relationships(&relationships(&record))?;
         return Ok(());
     }
     let policy = Policy::load()?;
@@ -407,11 +412,13 @@ pub fn depends(cache: &Path, target: &str) -> Result<()> {
         )
         .into());
     };
-    println!(
+    outln!(
         "{name}:{}={} [{}]",
-        candidate.arch, candidate.version, candidate.suite
-    );
-    print_relationships(&candidate.relationships);
+        candidate.arch,
+        candidate.version,
+        candidate.suite
+    )?;
+    print_relationships(&candidate.relationships)?;
     Ok(())
 }
 
@@ -512,20 +519,24 @@ pub fn upgradable(cache: &Path) -> Result<()> {
     let body = load(cache, &native, &policy)?;
     let rows = upgrades(&body, &status, &native, &policy)?;
     if rows.is_empty() {
-        println!("No newer versions for installed packages in the supported indexes.");
+        outln!("No newer versions for installed packages in the supported indexes.")?;
         return Ok(());
     }
-    println!("PACKAGE\tINSTALLED\tCANDIDATE\tSUITE\tSTATUS");
+    outln!("PACKAGE\tINSTALLED\tCANDIDATE\tSUITE\tSTATUS")?;
     for Upgrade {
         current,
         candidate,
         state,
     } in rows
     {
-        println!(
+        outln!(
             "{}:{}\t{}\t{}\t{}\t{state}",
-            current.name, current.arch, current.version, candidate.version, candidate.suite
-        );
+            current.name,
+            current.arch,
+            current.version,
+            candidate.version,
+            candidate.suite
+        )?;
     }
     Ok(())
 }

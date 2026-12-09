@@ -43,7 +43,7 @@ fn stage_archives(solver: &Solver, plan: &Plan, work: &Path) -> Result<HashMap<u
             &package.arch,
             &[],
         )?;
-        println!("Verified {} [{}]", package.label(), archive.suite);
+        outln!("Verified {} [{}]", package.label(), archive.suite)?;
         files.insert(id, file);
     }
     Ok(files)
@@ -111,7 +111,7 @@ fn execute_stages(
         run(&mut preview).map_err(|error| {
             format!("dpkg rejected {operation_name} stage {}: {error}", step + 1)
         })?;
-        println!("Applying stage {}/{}", step + 1, plan.stages.len());
+        outln!("Applying stage {}/{}", step + 1, plan.stages.len())?;
         journal.event(&format!("stage\t{}\tstarted", step + 1))?;
         let mut install = command("dpkg");
         install
@@ -254,7 +254,7 @@ impl Installation {
                 }
                 let solve_started = Instant::now();
                 if profile() {
-                    eprintln!(
+                    errln!(
                         "State and repository: {:.3}s",
                         started.elapsed().as_secs_f64()
                     );
@@ -272,7 +272,7 @@ impl Installation {
                     Request::Local(_) => unreachable!("handled above"),
                 };
                 if profile() {
-                    eprintln!(
+                    errln!(
                         "Dependency resolution: {:.3}s",
                         solve_started.elapsed().as_secs_f64()
                     );
@@ -296,38 +296,38 @@ impl Installation {
         })
     }
 
-    fn print(&self) {
+    fn print(&self) -> Result<()> {
         let Self { solver, plan, .. } = self;
         if upgrades_system(self.operation) {
-            println!(
+            outln!(
                 "Upgrade targets (fuc solver, {} choices tried)",
                 plan.attempts
-            );
+            )?;
             for &target in &plan.targets {
-                println!(
+                outln!(
                     "  {} [{}]",
                     solver.packages[target].label(),
                     plan.reasons[&target]
-                );
+                )?;
             }
         } else if plan.targets.len() == 1 {
-            println!(
+            outln!(
                 "Target: {} (fuc solver, {} dependency choices tried)",
                 solver.packages[plan.targets[0]].label(),
                 plan.attempts
-            );
+            )?;
         } else {
-            println!("Targets (fuc solver, {} choices tried)", plan.attempts);
+            outln!("Targets (fuc solver, {} choices tried)", plan.attempts)?;
             for &target in &plan.targets {
-                println!(
+                outln!(
                     "  {} [{}]",
                     solver.packages[target].label(),
                     plan.reasons[&target]
-                );
+                )?;
             }
         }
         for &id in &plan.removals {
-            println!(
+            outln!(
                 "  Remove {} [{}]",
                 solver.packages[id].label(),
                 if plan.remove_after == 0 {
@@ -335,16 +335,16 @@ impl Installation {
                 } else {
                     format!("after stage {}", plan.remove_after)
                 }
-            );
+            )?;
         }
         for &id in &plan.kept_back {
-            println!(
+            outln!(
                 "  Keep back {} [held or no compatible plan]",
                 solver.packages[id].label()
-            );
+            )?;
         }
         for (step, stage) in plan.stages.iter().enumerate() {
-            println!("Stage {}", step + 1);
+            outln!("Stage {}", step + 1)?;
             for &id in stage {
                 let package = &solver.packages[id];
                 let operation = solver.installed_version(id).map_or_else(
@@ -358,14 +358,15 @@ impl Installation {
                         ),
                     },
                 );
-                println!("  {operation} {} [{}]", package.label(), plan.reasons[&id]);
+                outln!("  {operation} {} [{}]", package.label(), plan.reasons[&id])?;
             }
         }
         if plan.stages.is_empty() && self.operation == Operation::Install {
-            println!("The selected version is already installed.");
+            outln!("The selected version is already installed.")?;
         } else if plan.stages.is_empty() {
-            println!("No upgrades in the supported indexes for the requested packages.");
+            outln!("No upgrades in the supported indexes for the requested packages.")?;
         }
+        Ok(())
     }
 
     fn execute(&self, cache: &Path, work: &Path) -> Result<()> {
@@ -402,7 +403,7 @@ impl Installation {
             return Ok(());
         }
         let mut journal = Journal::open(root, self.operation, &self.document)?;
-        println!("Transaction journal: {}", journal.path.display());
+        outln!("Transaction journal: {}", journal.path.display())?;
         let result = execute_stages(self, &files, &mut journal);
         journal.finish(result)
     }
@@ -419,7 +420,7 @@ pub fn index_catalog(
     let watermark = crate::trust::Watermark::load(cache)?;
     let hash = repo::snapshot_bundle(cache, &work.join(repo::INDEX_BUNDLE))?;
     if profile() {
-        eprintln!(
+        errln!(
             "Repository snapshot: {:.3}s",
             started.elapsed().as_secs_f64()
         );
@@ -433,11 +434,11 @@ pub fn index_catalog(
         result
     })?;
     if profile() {
-        eprintln!(
+        errln!(
             "Signature checks and decompression: {:.3}s",
             started.elapsed().saturating_sub(parse).as_secs_f64()
         );
-        eprintln!("Repository catalog parsing: {:.3}s", parse.as_secs_f64());
+        errln!("Repository catalog parsing: {:.3}s", parse.as_secs_f64());
     }
     Ok(hash)
 }
@@ -504,7 +505,7 @@ pub fn full_upgrade(cache: &Path, allow_remove: bool, action: Action<'_>) -> Res
 fn run_transaction(cache: &Path, request: &Request<'_>, action: Action<'_>) -> Result<()> {
     let scratch = Scratch::new(&std::env::temp_dir())?;
     let installation = Installation::prepare(cache, request, &scratch.path, None)?;
-    installation.print();
+    installation.print()?;
     let name = if request.operation() == Operation::LocalInstall {
         "install"
     } else {
@@ -512,11 +513,11 @@ fn run_transaction(cache: &Path, request: &Request<'_>, action: Action<'_>) -> R
     };
     match action {
         Action::Preview => {
-            println!("Preview only. Use {name} with --plan-out FILE to save this plan.")
+            outln!("Preview only. Use {name} with --plan-out FILE to save this plan.")?
         }
         Action::Save(path) => {
             plan_file::save(path, &installation.document)?;
-            println!("Saved {name} plan: {}", path.display());
+            outln!("Saved {name} plan: {}", path.display())?;
         }
         Action::Apply => installation.execute(cache, &scratch.path)?,
     }
@@ -527,6 +528,6 @@ pub fn apply(cache: &Path, file: &PlanFile) -> Result<()> {
     let saved = SavedPlan::parse(file)?;
     let scratch = Scratch::new(&std::env::temp_dir())?;
     let installation = Installation::prepare(cache, &saved.request, &scratch.path, Some(&saved))?;
-    installation.print();
+    installation.print()?;
     installation.execute(cache, &scratch.path)
 }

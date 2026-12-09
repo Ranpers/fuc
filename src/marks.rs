@@ -198,7 +198,7 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
                 .map(|(name, arch)| display_name(name, arch, &native))
                 .collect();
             for name in names {
-                println!("{name}");
+                outln!("{name}")?;
             }
         }
         "showmanual" => {
@@ -208,7 +208,7 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
                 .map(|(name, arch)| display_name(name, arch, &native))
                 .collect();
             for name in names {
-                println!("{name}");
+                outln!("{name}")?;
             }
         }
         "showhold" => {
@@ -225,23 +225,23 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
                 ));
             }
             for name in names {
-                println!("{name}");
+                outln!("{name}")?;
             }
         }
         "import-apt" => {
             let path = root.join(STORE);
             if path.try_exists()? {
-                println!("Existing fuc package marks: {}", path.display());
+                outln!("Existing fuc package marks: {}", path.display())?;
             } else {
                 if !root.join(LEGACY).try_exists()? {
                     return Err("APT package-mark file was not found; fuc treats unmarked packages as manual".into());
                 }
                 marks.write(root)?;
-                println!(
+                outln!(
                     "Imported {} automatic package marks into {}",
                     marks.automatic.len(),
                     path.display()
-                );
+                )?;
             }
         }
         "auto" | "manual" | "hold" | "unhold" => {
@@ -269,7 +269,7 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
                 }
                 marks.write(root)?;
                 for (name, arch) in selected {
-                    println!("{name}:{arch} {mode}");
+                    outln!("{name}:{arch} {mode}")?;
                 }
             } else {
                 let packages: Vec<_> = selected
@@ -282,7 +282,7 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
                     if mode == "hold" { "hold" } else { "install" },
                 )?;
                 for package in packages {
-                    println!("{package} {mode}");
+                    outln!("{package} {mode}")?;
                 }
             }
         }

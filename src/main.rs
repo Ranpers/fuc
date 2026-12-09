@@ -3,12 +3,31 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("fuc requires Linux and is intended for Debian 13");
 
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        crate::output::line(format_args!($($arg)*))
+    };
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => {
+        crate::output::text(format_args!($($arg)*))
+    };
+}
+
+macro_rules! errln {
+    ($($arg:tt)*) => {
+        crate::output::error(format_args!($($arg)*))
+    };
+}
+
 mod check;
 mod config;
 mod control;
 mod install;
 mod install_plan;
 mod marks;
+mod output;
 mod plan_file;
 mod policy;
 mod query;
@@ -217,13 +236,13 @@ fn dispatch() -> Result<()> {
     };
     let root = Path::new("/");
     match arguments.as_slice() {
-        [] | ["-h" | "--help"] => print!("{HELP}"),
-        ["-V" | "--version"] => println!("fuc {}", env!("CARGO_PKG_VERSION")),
+        [] | ["-h" | "--help"] => out!("{HELP}")?,
+        ["-V" | "--version"] => outln!("fuc {}", env!("CARGO_PKG_VERSION"))?,
         ["update"] => {
             let cache = cache()?;
             repo::update(&cache)?;
             if let Err(error) = query::warm(&cache) {
-                eprintln!("Repository updated, but preparing the query index failed: {error}");
+                errln!("Repository updated, but preparing the query index failed: {error}");
             }
         }
         ["search", prefix] => query::search(&cache()?, prefix)?,
@@ -394,25 +413,12 @@ fn install_options<'a>(mut arguments: &'a [&str]) -> Result<(Vec<&'a str>, Actio
 }
 
 fn main() -> ExitCode {
-    // Rust ignores SIGPIPE, so a reader that closes stdout turns into a write
-    // error that println! reports as a panic. Exit the way a Unix filter does.
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let message = info
-            .payload()
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| info.payload().downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        if message.contains("Broken pipe") {
-            std::process::exit(141);
-        }
-        default(info);
-    }));
     match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
+        // A reader that stopped listening is not a failure.
+        Err(error) if output::closed(&*error) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fuc: {error}");
+            output::error(format_args!("fuc: {error}"));
             ExitCode::FAILURE
         }
     }

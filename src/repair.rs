@@ -324,23 +324,23 @@ impl RepairPlan {
     fn print(&self) -> Result<()> {
         for (step, batch) in self.batches.iter().enumerate() {
             if self.repository.is_some() {
-                println!("Repair batch {}", step + 1);
+                outln!("Repair batch {}", step + 1)?;
             } else {
-                println!("Configuration batch {}", step + 1);
+                outln!("Configuration batch {}", step + 1)?;
             }
             for package in batch.iter().filter(|target| target.download.is_some()) {
-                println!("  Unpack {}", package.label);
+                outln!("  Unpack {}", package.label)?;
             }
             for package in batch {
-                println!("  Configure {}", package.label);
+                outln!("  Configure {}", package.label)?;
             }
         }
         for reason in &self.diagnostics {
-            println!("  Blocked {reason}");
+            outln!("  Blocked {reason}")?;
         }
         if self.batches.is_empty() || !self.unresolved.healthy() {
             if !self.batches.is_empty() {
-                println!("Issues expected to remain after repair");
+                outln!("Issues expected to remain after repair")?;
             }
             self.unresolved.write(&mut io::stdout().lock())?;
         }
@@ -383,7 +383,7 @@ impl RepairPlan {
         }
 
         let mut journal = Journal::open(root, Operation::Repair, &self.document)?;
-        println!("Transaction journal: {}", journal.path.display());
+        outln!("Transaction journal: {}", journal.path.display())?;
         match self.configure(root, &staged, &mut journal) {
             Err(error) => journal.finish(Err(error)),
             Ok(report) => {
@@ -429,7 +429,7 @@ impl RepairPlan {
                     &package.arch,
                     &package.relationship_fields(),
                 )?;
-                println!("Verified {} [{}]", target.label, archive.suite);
+                outln!("Verified {} [{}]", target.label, archive.suite)?;
                 files.push(file);
             }
             staged.push(files);
@@ -662,7 +662,7 @@ pub fn run(action: Action<'_>, root: &Path, cache: Option<&Path>) -> Result<()> 
         Action::Preview => Ok(()),
         Action::Save(path) => {
             plan_file::save(path, &plan.document)?;
-            println!("Saved repair plan: {}", path.display());
+            outln!("Saved repair plan: {}", path.display())?;
             Ok(())
         }
         Action::Apply => plan.execute(root, repository.as_ref()),

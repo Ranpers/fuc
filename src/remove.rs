@@ -206,31 +206,32 @@ impl Removal {
         if self.purge { "--purge" } else { "--remove" }
     }
 
-    fn print(&self) {
+    fn print(&self) -> Result<()> {
         if self.plan.batch.is_empty() {
             if matches!(
                 self.operation,
                 Operation::Autoremove | Operation::AutoremovePurge
             ) {
-                println!("No automatically installed packages are no longer required.");
+                outln!("No automatically installed packages are no longer required.")?;
             } else {
-                println!("Nothing to remove.");
+                outln!("Nothing to remove.")?;
             }
-            return;
+            return Ok(());
         }
         let verb = if self.purge { "Purge" } else { "Remove" };
         for package in &self.plan.batch {
-            println!("{verb} {}", package.label());
+            outln!("{verb} {}", package.label())?;
         }
         for impact in &self.plan.impacts {
-            println!("  {impact}");
+            outln!("  {impact}")?;
         }
         if !self.cleanup && !self.plan.candidates.is_empty() {
-            println!("New orphans kept by this plan (use --with-new-orphans to include):");
+            outln!("New orphans kept by this plan (use --with-new-orphans to include):")?;
             for package in &self.plan.candidates {
-                println!("  {}", package.label());
+                outln!("  {}", package.label())?;
             }
         }
+        Ok(())
     }
 
     fn keys(&self) -> Vec<String> {
@@ -276,7 +277,7 @@ impl Removal {
             expected.remove(&(package.name.clone(), arch.clone()));
         }
         let mut journal = Journal::open(root, self.operation, &self.document)?;
-        println!("Transaction journal: {}", journal.path.display());
+        outln!("Transaction journal: {}", journal.path.display())?;
         journal.event("stage\t1\tstarted")?;
         let result = (|| {
             run(dpkg(root)
@@ -351,23 +352,23 @@ fn transact(request: &Request<'_>, action: Action<'_>, root: &Path) -> Result<()
         None
     };
     let removal = request.prepare(root, &scratch.path, None)?;
-    removal.print();
+    removal.print()?;
     match action {
         Action::Preview => {
             removal.preflight(root, false)?;
-            println!(
+            outln!(
                 "Preview only. Use {} with --plan-out FILE to save this plan.",
                 removal.command
-            );
+            )?;
         }
         Action::Save(path) => {
             removal.preflight(root, false)?;
             plan_file::save(path, &removal.document)?;
-            println!(
+            outln!(
                 "Saved {} plan: {}",
                 removal.operation.name(),
                 path.display()
-            );
+            )?;
         }
         Action::Apply => removal.execute_locked(root, &scratch.path)?,
     }
@@ -381,7 +382,7 @@ pub fn apply(file: &PlanFile, root: &Path) -> Result<()> {
     let _lock = FrontendLock::acquire(root)?;
     let removal = request.prepare(root, &scratch.path, Some(&binding))?;
     file.check(&removal.document)?;
-    removal.print();
+    removal.print()?;
     removal.execute_locked(root, &scratch.path)
 }
 

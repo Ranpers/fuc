@@ -144,7 +144,7 @@ impl<'a> Graph<'a> {
         Ok(id)
     }
 
-    fn explain(&self, id: usize) {
+    fn explain(&self, id: usize) -> Result<()> {
         let mut rows = BTreeSet::new();
         for &index in &self.reverse[id] {
             let group = &self.groups[index];
@@ -170,8 +170,9 @@ impl<'a> Graph<'a> {
             ));
         }
         for row in rows {
-            println!("{row}");
+            outln!("{row}")?;
         }
+        Ok(())
     }
 
     fn reachable(
@@ -636,13 +637,13 @@ pub fn query(target: Option<&str>, root: &Path) -> Result<()> {
     let automatic = snapshot.automatic.split_whitespace().collect();
     let Some(target) = target else {
         for package in graph.unreachable(&automatic, &keep, &snapshot.native) {
-            println!("{package}");
+            outln!("{package}")?;
         }
         return Ok(());
     };
     let id = graph.find(target)?;
     let package = &graph.packages[id];
-    println!(
+    outln!(
         "{} {} ({})",
         package.key(),
         package.version,
@@ -651,14 +652,14 @@ pub fn query(target: Option<&str>, root: &Path) -> Result<()> {
         } else {
             "manual"
         }
-    );
+    )?;
     if kept(package, &keep) {
-        println!("  Kept by system package policy");
+        outln!("  Kept by system package policy")?;
     }
     if package.protected || package.held {
-        println!("  Debian system protection or hold");
+        outln!("  Debian system protection or hold")?;
     }
-    graph.explain(id);
+    graph.explain(id)?;
     Ok(())
 }
 
@@ -667,7 +668,7 @@ pub fn query(target: Option<&str>, root: &Path) -> Result<()> {
 pub fn list(prefix: Option<&str>, root: &Path) -> Result<()> {
     let snapshot = Snapshot::read(root)?;
     for line in listed(&snapshot, prefix)? {
-        println!("{line}");
+        outln!("{line}")?;
     }
     Ok(())
 }
