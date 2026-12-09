@@ -405,6 +405,7 @@ pub fn index_catalog(
     policy: &Policy,
 ) -> Result<String> {
     let started = Instant::now();
+    let watermark = crate::trust::Watermark::load(cache)?;
     let hash = repo::snapshot_bundle(cache, &work.join(repo::INDEX_BUNDLE))?;
     if profile() {
         eprintln!(
@@ -414,7 +415,7 @@ pub fn index_catalog(
     }
     let started = Instant::now();
     let mut parse = std::time::Duration::ZERO;
-    repo::visit_indexes(work, work, native, &mut |text, source| {
+    repo::visit_indexes(work, work, native, &watermark, &mut |text, source| {
         let started = Instant::now();
         let result = solver.add_catalog(text, source, policy);
         parse += started.elapsed();

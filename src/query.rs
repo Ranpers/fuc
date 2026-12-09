@@ -150,6 +150,7 @@ fn build_index<'a>(
     configuration: String,
     policy: &Policy,
 ) -> Result<(String, Identity<'a>, ScanValidity)> {
+    let watermark = crate::trust::Watermark::load(cache)?;
     let scratch = Scratch::new(&std::env::temp_dir())?;
     let bundle = repo::snapshot_bundle(cache, &scratch.path.join(INDEX_BUNDLE))?;
     let identity = Identity {
@@ -165,8 +166,12 @@ fn build_index<'a>(
         priority: i32,
     }
     let mut entries: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-    let validity =
-        repo::visit_indexes(&scratch.path, &scratch.path, native, &mut |text, source| {
+    let validity = repo::visit_indexes(
+        &scratch.path,
+        &scratch.path,
+        native,
+        &watermark,
+        &mut |text, source| {
             policy.prepare(text, Some(&source.origin))?;
             for record in crate::control::package_records(text) {
                 let arch = field(&record, "Architecture")?;
@@ -198,7 +203,8 @@ fn build_index<'a>(
                 }
             }
             Ok(())
-        })?;
+        },
+    )?;
     if query_configuration(native, &Policy::load()?)? != identity.keyring {
         return Err("repository configuration or pins changed; rerun the command".into());
     }

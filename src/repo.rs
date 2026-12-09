@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{Source, Sources};
 use crate::control::{Record, arch_matches, architecture, field, records, split_package};
 use crate::policy::{Policy, ReleaseOrigin, compare};
+use crate::trust::{self, Watermark};
 use crate::{Result, Scratch, capture, command, launch_error, sha256_file, sha256_input};
 
 const RELEASE_MAX: u64 = 1024 * 1024;
@@ -552,17 +554,16 @@ struct BundleInfo {
     validity: ScanValidity,
 }
 
+fn unavailable(error: impl std::fmt::Display) -> String {
+    format!("cannot read repository indexes; run fuc update: {error}")
+}
+
 fn open_bundle(cache: &Path) -> Result<File> {
+    trust::verify_cache(cache)?;
     let path = cache.join(INDEX_BUNDLE);
-    let unavailable = |error| format!("cannot read repository indexes; run fuc update: {error}");
-    if !fs::metadata(&path).map_err(unavailable)?.is_file() {
-        return Err("invalid repository bundle file type; run fuc update".into());
-    }
-    let file = File::open(path).map_err(unavailable)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > BUNDLE_MAX {
-        return Err("invalid repository bundle size or file type; run fuc update".into());
-    }
+    let Some(file) = trust::open_private(&path, BUNDLE_MAX).map_err(unavailable)? else {
+        return Err(unavailable(format!("{} is missing", path.display())).into());
+    };
     Ok(file)
 }
 
@@ -575,6 +576,7 @@ fn read_bundle(
     work: &Path,
     arch: &str,
     sources: &Sources,
+    watermark: &Watermark,
     mut visitor: Option<&mut IndexVisitor<'_>>,
 ) -> Result<(File, BundleInfo)> {
     let file = open_bundle(cache)?;
@@ -632,6 +634,7 @@ fn read_bundle(
             arch,
             visitor.is_some(),
         )?;
+        watermark.check(&source.uri, &source.suite, release.date)?;
         info.dates.push(release.date);
         info.validity.latest_release = info.validity.latest_release.max(release.date);
         info.validity.valid_until = info.validity.valid_until.min(release.valid_until);
@@ -720,23 +723,19 @@ pub fn native_arch() -> Result<String> {
 
 pub fn update(cache: &Path) -> Result<()> {
     capture(command("gpgv").arg("--version"))?;
-    fs::create_dir_all(cache)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(cache.join("update.lock"))?;
+    trust::prepare_cache(cache)?;
+    let lock = update_lock(cache)?;
     lock.lock()?;
     let work = Scratch::new(cache)?;
     let arch = native_arch()?;
     let sources = Sources::load(&arch)?;
-    let trust = sources.trust()?;
+    let configuration = sources.trust()?;
     if sources.entries.is_empty() {
         return Err("no binary repositories are configured for the native architecture".into());
     }
+    let mut watermark = Watermark::load(cache)?;
     let mut previous = if cache.join(INDEX_BUNDLE).exists() {
-        match read_bundle(cache, &work.path, &arch, &sources, None) {
+        match read_bundle(cache, &work.path, &arch, &sources, &watermark, None) {
             Ok(bundle) => Some(bundle),
             Err(error) => {
                 eprintln!("Rebuilding the cache from authenticated remote metadata: {error}");
@@ -746,8 +745,18 @@ pub fn update(cache: &Path) -> Result<()> {
     } else {
         None
     };
+    // Adopt the dates of a bundle that predates the watermark file.
+    if let Some((_, info)) = &previous {
+        for (source, date) in sources.entries.iter().zip(&info.dates) {
+            watermark.record(&source.uri, &source.suite, *date);
+        }
+    }
     let staged = work.path.join("bundle");
-    let mut bundle = File::create(&staged)?;
+    let mut bundle = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&staged)?;
     if sources.custom {
         bundle.write_all(BUNDLE_MAGIC)?;
         bundle.write_all(sources.layout()?.as_bytes())?;
@@ -755,7 +764,7 @@ pub fn update(cache: &Path) -> Result<()> {
     let release_file = work.path.join("network-Release");
     let signature_file = work.path.join("network-Release.gpg");
     let index_file = work.path.join("network-Packages");
-    for (position, source) in sources.entries.iter().enumerate() {
+    for source in &sources.entries {
         let prefix = source.prefix();
         let suite = &source.suite;
         let signature =
@@ -772,13 +781,8 @@ pub fn update(cache: &Path) -> Result<()> {
             };
         let release =
             authenticated_release(&release_file, signature, &work.path, source, &arch, true)?;
-        if previous
-            .as_ref()
-            .and_then(|(_, info)| info.dates.get(position))
-            .is_some_and(|date| release.date < *date)
-        {
-            return Err(format!("{suite} Release is older than the installed cache").into());
-        }
+        watermark.check(&source.uri, &source.suite, release.date)?;
+        watermark.record(&source.uri, &source.suite, release.date);
         let size =
             fs::metadata(&release_file)?.len() | if signature.is_some() { DETACHED } else { 0 };
         bundle.write_all(&size.to_le_bytes())?;
@@ -823,7 +827,7 @@ pub fn update(cache: &Path) -> Result<()> {
             source.uri
         );
     }
-    if Sources::load(&arch)?.trust()? != trust {
+    if Sources::load(&arch)?.trust()? != configuration {
         return Err(
             "repository configuration or keys changed during update; rerun the command".into(),
         );
@@ -831,7 +835,31 @@ pub fn update(cache: &Path) -> Result<()> {
     bundle.sync_all()?;
     fs::rename(staged, cache.join(INDEX_BUNDLE))?;
     File::open(cache)?.sync_all()?;
+    watermark.store()?;
     Ok(())
+}
+
+fn update_lock(cache: &Path) -> Result<File> {
+    let path = cache.join("update.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(format!(
+                "update lock {} must be a regular file; remove it and retry",
+                path.display()
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)?)
 }
 
 fn reuse_block(
@@ -856,11 +884,12 @@ pub fn visit_indexes(
     cache: &Path,
     work: &Path,
     arch: &str,
+    watermark: &Watermark,
     visitor: &mut IndexVisitor<'_>,
 ) -> Result<ScanValidity> {
     let sources = Sources::load(arch)?;
     let trust = sources.trust()?;
-    let (_, info) = read_bundle(cache, work, arch, &sources, Some(visitor))?;
+    let (_, info) = read_bundle(cache, work, arch, &sources, watermark, Some(visitor))?;
     if Sources::load(arch)?.trust()? != trust {
         return Err(
             "repository configuration or keys changed during verification; rerun the command"
@@ -893,41 +922,48 @@ pub fn download(cache: &Path, target: &str, output_dir: &Path) -> Result<()> {
     let work = Scratch::new(output_dir)?;
     let native = native_arch()?;
     let policy = Policy::load()?;
+    let watermark = Watermark::load(cache)?;
     let mut selected: Option<Candidate> = None;
-    visit_indexes(cache, &work.path, &native, &mut |text, source| {
-        policy.prepare(text, Some(&source.origin))?;
-        for record in crate::control::records_named(text, name) {
-            let candidate_arch = field(&record, "Architecture")?;
-            if !arch_matches(&native, arch, candidate_arch) {
-                continue;
+    visit_indexes(
+        cache,
+        &work.path,
+        &native,
+        &watermark,
+        &mut |text, source| {
+            policy.prepare(text, Some(&source.origin))?;
+            for record in crate::control::records_named(text, name) {
+                let candidate_arch = field(&record, "Architecture")?;
+                if !arch_matches(&native, arch, candidate_arch) {
+                    continue;
+                }
+                let version = field(&record, "Version")?;
+                if requested_version
+                    .is_some_and(|wanted| !crate::control::version_cmp(version, wanted).is_eq())
+                {
+                    continue;
+                }
+                let priority = policy.priority(&record, Some(&source.origin), &native)?;
+                if priority <= 0
+                    || selected.as_ref().is_some_and(|current| {
+                        !compare(priority, version, current.priority, &current.version).is_gt()
+                    })
+                {
+                    continue;
+                }
+                selected = Some(Candidate {
+                    version: version.to_owned(),
+                    arch: candidate_arch.to_owned(),
+                    archive: Archive::from_record(
+                        &record,
+                        source.suite.clone(),
+                        source.mirror.clone(),
+                    )?,
+                    priority,
+                });
             }
-            let version = field(&record, "Version")?;
-            if requested_version
-                .is_some_and(|wanted| !crate::control::version_cmp(version, wanted).is_eq())
-            {
-                continue;
-            }
-            let priority = policy.priority(&record, Some(&source.origin), &native)?;
-            if priority <= 0
-                || selected.as_ref().is_some_and(|current| {
-                    !compare(priority, version, current.priority, &current.version).is_gt()
-                })
-            {
-                continue;
-            }
-            selected = Some(Candidate {
-                version: version.to_owned(),
-                arch: candidate_arch.to_owned(),
-                archive: Archive::from_record(
-                    &record,
-                    source.suite.clone(),
-                    source.mirror.clone(),
-                )?,
-                priority,
-            });
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     let selected = selected.ok_or_else(|| {
         format!("{target} has no eligible version in the supported repository indexes")
     })?;

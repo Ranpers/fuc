@@ -18,6 +18,7 @@ mod repo;
 mod solver;
 mod system;
 mod transaction;
+mod trust;
 
 use std::error::Error;
 use std::fs::{self, DirBuilder, File};
