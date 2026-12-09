@@ -107,6 +107,8 @@ Transactions are logged in `/var/lib/fuc/transactions/`. If a maintainer script 
 
 By default, fuc uses the `main` component of Debian's `trixie`, `trixie-updates`, and `trixie-security` repositories. It verifies Release signatures and checks the hashes of package indexes and downloaded archives. Unchanged index data is reused on subsequent updates.
 
+The cache keeps the uncompressed index text, which the Release signs directly. When an index changes and the repository publishes a single-hop signed diff from the cached text to the new one, fuc applies the diff after checking the result against the Release; otherwise it downloads a compressed copy and decompresses it. The cache is therefore larger than a compressed mirror but updates transfer much less and reads need no decompression.
+
 fuc records the newest signed Release date it has accepted for each source in `release-watermark` in the cache directory, and refuses older metadata. A replayed index is therefore rejected even when the cached copy is missing or damaged. fuc also refuses to use a cache directory that other users can write to.
 
 To add a third-party repository, save a deb822 file such as `/etc/fuc/sources.list.d/example.sources`. Point `Signed-By` to the public key published by the repository operator.

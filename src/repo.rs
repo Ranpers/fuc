@@ -11,10 +11,15 @@ use crate::config::{Source, Sources};
 use crate::control::{Record, arch_matches, architecture, field, records, split_package};
 use crate::policy::{Policy, ReleaseOrigin, compare};
 use crate::trust::{self, Watermark};
-use crate::{Result, Scratch, capture, command, launch_error, sha256_file, sha256_input};
+use crate::{
+    Result, Scratch, capture, command, launch_error, sha256_bytes, sha256_file, sha256_input,
+};
 
 const RELEASE_MAX: u64 = 1024 * 1024;
-const INDEX_MAX: u64 = 48 * 1024 * 1024;
+/// At most one index, uncompressed: the native `Packages` file can be well
+/// over 48 MiB before compression.
+const INDEX_MAX: u64 = 256 * 1024 * 1024;
+const DIFF_MAX: u64 = 2 * 1024 * 1024;
 const UNPACKED_MAX: u64 = 192 * 1024 * 1024;
 pub const INDEX_BUNDLE: &str = "indexes";
 const BUNDLE_MAGIC: &[u8] = b"FUCIDX\n";
@@ -68,6 +73,9 @@ struct Release {
     valid_until: u64,
     by_hash: bool,
     indexes: Vec<(String, FileInfo)>,
+    /// Every file the Release lists, to find a compressed variant and the
+    /// patch index of an uncompressed one.
+    paths: HashMap<String, FileInfo>,
     suite: String,
     codename: String,
     origin: String,
@@ -123,30 +131,34 @@ impl Release {
         }
         let by_hash = record.get("Acquire-By-Hash") == Some(&"yes");
         let advertised = get("Architectures");
-        let paths = field(&record, "SHA256")?
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                let (hash, size, path) = (parts.next()?, parts.next()?, parts.next()?);
-                (parts.next().is_none()).then_some((path, (size, hash)))
-            })
-            .collect::<HashMap<_, _>>();
+        let mut paths = HashMap::new();
+        for line in field(&record, "SHA256")?.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(hash), Some(size), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if parts.next().is_some() {
+                continue;
+            }
+            if let Ok(index) = FileInfo::new(path, size, hash) {
+                paths.insert(path.to_owned(), index);
+            }
+        }
         let mut indexes = Vec::new();
+        // An uncompressed index is the form the cache stores, so it is the
+        // preferred variant; the compressed ones are only a transport.
         let find = |base: &str| -> Result<Option<FileInfo>> {
-            for extension in [".xz", ".gz", ""] {
+            for extension in ["", ".xz", ".gz"] {
                 let path = format!("{base}{extension}");
-                if source.official && extension != ".xz" {
-                    break;
-                }
-                if let Some(&(size, hash)) = paths
+                if let Some(index) = paths
                     .get(path.as_str())
                     .or_else(|| paths.get(format!("./{path}").as_str()))
                 {
-                    let index = FileInfo::new(&path, size, hash)?;
                     if index.size > INDEX_MAX {
                         return Err(format!("index exceeds the size limit: {path}").into());
                     }
-                    return Ok(Some(index));
+                    return Ok(Some(index.clone()));
                 }
             }
             Ok(None)
@@ -169,7 +181,7 @@ impl Release {
                     if let Some(index) = find(&base)? {
                         indexes.push((component.clone(), index));
                     } else if source.official {
-                        return Err(format!("{suite} lacks {base}.xz").into());
+                        return Err(format!("{suite} lacks {base}").into());
                     }
                 }
                 if indexes.len() == start {
@@ -185,6 +197,7 @@ impl Release {
             valid_until,
             by_hash,
             indexes,
+            paths,
             suite: get("Suite").to_owned(),
             codename: get("Codename").to_owned(),
             origin: get("Origin").to_owned(),
@@ -551,10 +564,12 @@ pub struct ScanValidity {
 }
 
 struct BundleInfo {
-    dates: Vec<u64>,
     /// Raw Release and signature blocks, kept to detect an unchanged update.
     releases: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     blocks: HashMap<String, (u64, u64)>,
+    /// The chosen index of every source, in order, so the next update can
+    /// patch or reuse each one.
+    indexes: Vec<Vec<(String, FileInfo)>>,
     validity: ScanValidity,
 }
 
@@ -600,9 +615,9 @@ fn read_bundle(
         return Err("configured repositories changed; run fuc update".into());
     }
     let mut info = BundleInfo {
-        dates: Vec::with_capacity(sources.entries.len()),
         releases: Vec::new(),
         blocks: HashMap::new(),
+        indexes: Vec::with_capacity(sources.entries.len()),
         validity: ScanValidity {
             latest_release: 0,
             valid_until: u64::MAX,
@@ -640,7 +655,7 @@ fn read_bundle(
             visitor.is_some(),
         )?;
         watermark.check(&source.uri, &source.suite, release.date)?;
-        info.dates.push(release.date);
+        info.indexes.push(release.indexes.clone());
         if visitor.is_none() {
             let signature = signature.map(fs::read).transpose()?;
             info.releases.push((fs::read(&release_file)?, signature));
@@ -715,20 +730,13 @@ fn read_bundle(
     Ok((bundle.into_inner(), info))
 }
 
-pub fn default_cache(reuse_legacy: bool) -> Result<PathBuf> {
+pub fn default_cache() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CACHE_HOME").filter(|path| !path.is_empty()) {
         Some(cache) => PathBuf::from(cache),
         None => PathBuf::from(std::env::var_os("HOME").ok_or("set HOME or pass --cache DIR")?)
             .join(".cache"),
     };
-    let current = base.join("fuc");
-    if reuse_legacy && !current.join(INDEX_BUNDLE).try_exists()? {
-        let previous = base.join("debgraph");
-        if previous.join(INDEX_BUNDLE).try_exists()? {
-            return Ok(previous);
-        }
-    }
-    Ok(current)
+    Ok(base.join("fuc"))
 }
 
 pub fn native_arch() -> Result<String> {
@@ -764,12 +772,7 @@ pub fn update(cache: &Path) -> Result<()> {
     } else {
         None
     };
-    // Adopt the dates of a bundle that predates the watermark file.
-    if let Some((_, info)) = &previous {
-        for (source, date) in sources.entries.iter().zip(&info.dates) {
-            watermark.record(&source.uri, &source.suite, *date);
-        }
-    }
+
     let staged = work.path.join("bundle");
     // Fetch every Release before writing anything, so an unchanged repository
     // leaves the existing bundle and indexes untouched. Fetches overlap
@@ -872,15 +875,34 @@ pub fn update(cache: &Path) -> Result<()> {
     let work_dir = work.path.as_path();
     let mut jobs = Vec::new();
     let mut counts = Vec::with_capacity(sources.entries.len());
-    for ((release, _, _), source) in fetched.iter().zip(&sources.entries) {
+    for (position, ((release, _, _), source)) in fetched.iter().zip(&sources.entries).enumerate() {
         counts.push(release.indexes.len());
         let prefix = source.prefix();
+        let previous_indexes = previous
+            .as_ref()
+            .and_then(|(_, info)| info.indexes.get(position));
         for (_, index) in &release.indexes {
+            let previous = previous_indexes.and_then(|indexes| {
+                indexes
+                    .iter()
+                    .find(|(_, other)| base_path(&other.path) == base_path(&index.path))
+                    .map(|(_, index)| index.clone())
+            });
+            let diff_index = (!compressed(&index.path))
+                .then(|| {
+                    release
+                        .paths
+                        .get(&format!("{}.diff/Index", index.path))
+                        .cloned()
+                })
+                .flatten();
             jobs.push(IndexJob {
                 number: jobs.len(),
                 prefix: prefix.clone(),
                 by_hash: release.by_hash,
                 index: index.clone(),
+                diff_index,
+                previous,
             });
         }
     }
@@ -890,11 +912,11 @@ pub fn update(cache: &Path) -> Result<()> {
     let blocks = previous.as_ref().map(|(_, info)| &info.blocks);
     let mut staged_indexes = Vec::with_capacity(jobs.len());
     for chunk in jobs.chunks(parallel) {
-        let results = std::thread::scope(|scope| -> Result<Vec<(PathBuf, bool)>> {
+        let results = std::thread::scope(|scope| -> Result<Vec<(PathBuf, Stage)>> {
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|job| {
-                    scope.spawn(move || -> std::result::Result<bool, String> {
+                    scope.spawn(move || -> std::result::Result<Stage, String> {
                         stage_index(job, work_dir, blocks, bundle_path)
                             .map_err(|error| error.to_string())
                     })
@@ -904,10 +926,10 @@ pub fn update(cache: &Path) -> Result<()> {
                 .into_iter()
                 .zip(chunk)
                 .map(|(handle, job)| {
-                    let reused = handle
+                    let stage = handle
                         .join()
                         .map_err(|_| "repository index worker failed")??;
-                    Ok((work_dir.join(format!("index-{}", job.number)), reused))
+                    Ok((work_dir.join(format!("index-{}", job.number)), stage))
                 })
                 .collect()
         })?;
@@ -936,11 +958,14 @@ pub fn update(cache: &Path) -> Result<()> {
             bundle.write_all(signature)?;
         }
         let mut reused = 0;
+        let mut patched = 0;
         let mut downloaded = 0;
         for _ in 0..*count {
-            let (path, was_reused) = &staged_indexes[cursor];
-            if *was_reused {
+            let (path, stage) = &staged_indexes[cursor];
+            if stage.reused {
                 reused += 1;
+            } else if stage.patched {
+                patched += 1;
             } else {
                 downloaded += 1;
             }
@@ -951,7 +976,7 @@ pub fn update(cache: &Path) -> Result<()> {
             cursor += 1;
         }
         outln!(
-            "Verified {} {suite} ({arch} and architecture-independent packages, {reused} reused, {downloaded} downloaded)",
+            "Verified {} {suite} ({arch} and architecture-independent packages, {reused} reused, {patched} patched, {downloaded} downloaded)",
             source.uri
         )?;
     }
@@ -976,6 +1001,30 @@ struct IndexJob {
     prefix: String,
     by_hash: bool,
     index: FileInfo,
+    /// The signed patch index for an uncompressed index, when the Release
+    /// lists one.
+    diff_index: Option<FileInfo>,
+    /// The previous release's index for the same component, to patch it.
+    previous: Option<FileInfo>,
+}
+
+fn compressed(path: &str) -> bool {
+    [".xz", ".gz", ".bz2", ".lzma"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
+fn base_path(path: &str) -> &str {
+    [".xz", ".gz", ".bz2", ".lzma"]
+        .iter()
+        .find_map(|extension| path.strip_suffix(extension))
+        .unwrap_or(path)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stage {
+    reused: bool,
+    patched: bool,
 }
 
 fn stage_index(
@@ -983,7 +1032,7 @@ fn stage_index(
     work: &Path,
     blocks: Option<&HashMap<String, (u64, u64)>>,
     bundle: &Path,
-) -> Result<bool> {
+) -> Result<Stage> {
     let destination = work.join(format!("index-{}", job.number));
     let reused = match (blocks, File::open(bundle)) {
         (Some(blocks), Ok(mut previous)) => {
@@ -992,19 +1041,59 @@ fn stage_index(
         _ => false,
     };
     if reused {
-        return Ok(true);
+        return Ok(Stage {
+            reused: true,
+            patched: false,
+        });
     }
-    if job.by_hash {
-        let dir = job.index.path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let base = if dir.is_empty() {
-            job.prefix.clone()
-        } else {
-            format!("{}/{}", job.prefix, dir)
-        };
-        let by_hash = format!("{base}/by-hash/SHA256/{}", job.index.hash);
-        if fetch_optional(&by_hash, &destination, job.index.size)? {
+    if compressed(&job.index.path) {
+        // The Release offers only a compressed variant: keep the block as it
+        // is and decompress it when it is read.
+        if job.by_hash {
+            let dir = job.index.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let base = if dir.is_empty() {
+                job.prefix.clone()
+            } else {
+                format!("{}/{}", job.prefix, dir)
+            };
+            let by_hash = format!("{base}/by-hash/SHA256/{}", job.index.hash);
+            if fetch_optional(&by_hash, &destination, job.index.size)? {
+                job.index.verify(&destination)?;
+                return Ok(Stage::default());
+            }
+        }
+        fetch(
+            &format!("{}/{}", job.prefix, job.index.path),
+            &destination,
+            job.index.size,
+        )?;
+        job.index.verify(&destination)?;
+        return Ok(Stage::default());
+    }
+    // The cache stores the uncompressed text: patch it when the signed patch
+    // index allows, otherwise download a compressed variant and decompress it.
+    if let Some(text) = patched_index(job, work, blocks, bundle)? {
+        fs::write(&destination, text)?;
+        job.index.verify(&destination)?;
+        return Ok(Stage {
+            reused: false,
+            patched: true,
+        });
+    }
+    let archive = work.join(format!("download-{}", job.number));
+    let limit = job.index.size.saturating_add(1 << 20).max(1);
+    for extension in [".xz", ".gz"] {
+        let url = format!("{}/{}{extension}", job.prefix, job.index.path);
+        if fetch_optional(&url, &archive, limit)? {
+            decompress_to(
+                &archive,
+                &destination,
+                extension,
+                job.index.size,
+                &job.index.path,
+            )?;
             job.index.verify(&destination)?;
-            return Ok(false);
+            return Ok(Stage::default());
         }
     }
     fetch(
@@ -1013,7 +1102,285 @@ fn stage_index(
         job.index.size,
     )?;
     job.index.verify(&destination)?;
-    Ok(false)
+    Ok(Stage::default())
+}
+
+fn decompress_to(
+    archive: &Path,
+    destination: &Path,
+    extension: &str,
+    expected: u64,
+    name: &str,
+) -> Result<()> {
+    let mut decompress = match extension {
+        ".xz" => command("xz"),
+        ".gz" => command("gzip"),
+        _ => return Err(format!("unsupported index compression: {name}").into()),
+    };
+    decompress
+        .args(["--decompress", "--stdout", "--"])
+        .arg(archive)
+        .stdout(Stdio::piped());
+    let mut child = decompress
+        .spawn()
+        .map_err(|error| launch_error(&decompress, error))?;
+    let mut stdout = child.stdout.take().ok_or("missing decompressor output")?;
+    let mut file = File::create(destination)?;
+    let copied = io::copy(&mut stdout.by_ref().take(expected + 1), &mut file)?;
+    drop(stdout);
+    let status = child.wait()?;
+    if !status.success() || copied != expected {
+        return Err(format!("cannot decompress {name} to its signed size").into());
+    }
+    Ok(())
+}
+
+/// Applies a signed single-hop patch to the previous index text.
+fn patched_index(
+    job: &IndexJob,
+    work: &Path,
+    blocks: Option<&HashMap<String, (u64, u64)>>,
+    bundle: &Path,
+) -> Result<Option<String>> {
+    let (Some(diff_index), Some(previous)) = (&job.diff_index, &job.previous) else {
+        return Ok(None);
+    };
+    let Some(&(offset, size)) = blocks.and_then(|blocks| blocks.get(&previous.hash)) else {
+        return Ok(None);
+    };
+    if previous.size != size {
+        return Ok(None);
+    }
+    let old_path = work.join(format!("previous-{}", job.number));
+    let mut previous_bundle = File::open(bundle)?;
+    previous_bundle.seek(SeekFrom::Start(offset))?;
+    exact_copy(&mut previous_bundle, &old_path, size)?;
+    previous.verify(&old_path)?;
+    let old = unpack(&old_path, previous)?;
+    let old_hash = sha256_bytes(old.as_bytes())?;
+
+    let diff_path = work.join(format!("diff-{}", job.number));
+    let url = format!("{}/{}", job.prefix, diff_index.path);
+    if !fetch_optional(&url, &diff_path, DIFF_MAX)? {
+        return Ok(None);
+    }
+    diff_index.verify(&diff_path)?;
+    let Ok(text) = fs::read_to_string(&diff_path) else {
+        return Ok(None);
+    };
+    let Some(index) = parse_diff_index(&text) else {
+        return Ok(None);
+    };
+    if index.current != job.index.hash {
+        return Ok(None);
+    }
+    let Some(patch) = index.patch_for(&old_hash) else {
+        return Ok(None);
+    };
+    let patch_path = work.join(format!("patch-{}", job.number));
+    let base = format!(
+        "{}/{}",
+        job.prefix,
+        diff_index.path.trim_end_matches("/Index")
+    );
+    let patch_text = if let Some((hash, size, name)) = &patch.patches {
+        if !fetch_optional(&format!("{base}/{name}"), &patch_path, DIFF_MAX)? {
+            return Ok(None);
+        }
+        if sha256_file(&patch_path)? != *hash {
+            return Ok(None);
+        }
+        let _ = size;
+        match fs::read_to_string(&patch_path) {
+            Ok(text) => text,
+            Err(_) => return Ok(None),
+        }
+    } else if let Some((hash, size, name)) = &patch.download {
+        if !fetch_optional(&format!("{base}/{name}"), &patch_path, DIFF_MAX)? {
+            return Ok(None);
+        }
+        if sha256_file(&patch_path)? != *hash {
+            return Ok(None);
+        }
+        let info = FileInfo::new(name, &size.to_string(), hash)?;
+        unpack(&patch_path, &info)?
+    } else {
+        return Ok(None);
+    };
+    let Ok(text) = apply_patch(&old, &patch_text) else {
+        return Ok(None);
+    };
+    if text.len() as u64 != job.index.size || sha256_bytes(text.as_bytes())? != job.index.hash {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+struct DiffPatch {
+    patches: Option<(String, u64, String)>,
+    download: Option<(String, u64, String)>,
+}
+
+struct DiffIndex {
+    current: String,
+    history: Vec<(String, u64, String)>,
+    patches: Vec<(String, u64, String)>,
+    downloads: Vec<(String, u64, String)>,
+}
+
+impl DiffIndex {
+    /// Finds the patch that turns the index with `old_hash` into the current
+    /// one, preferring the listed downloads.
+    fn patch_for(&self, old_hash: &str) -> Option<DiffPatch> {
+        let name = &self.history.iter().find(|(hash, _, _)| hash == old_hash)?.2;
+        let find = |list: &[(String, u64, String)], suffix: &str| {
+            list.iter()
+                .find(|(_, _, candidate)| {
+                    candidate == name || candidate == &format!("{name}{suffix}")
+                })
+                .cloned()
+        };
+        let patch = DiffPatch {
+            patches: find(&self.patches, ""),
+            download: find(&self.downloads, ".gz"),
+        };
+        (patch.patches.is_some() || patch.download.is_some()).then_some(patch)
+    }
+}
+
+fn parse_diff_index(text: &str) -> Option<DiffIndex> {
+    let record = records(text).next()?;
+    let lines = |value: &str| -> Vec<(String, u64, String)> {
+        value
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let (hash, size, name) = (parts.next()?, parts.next()?, parts.next()?);
+                let size = size.parse().ok()?;
+                (parts.next().is_none()).then(|| (hash.to_owned(), size, name.to_owned()))
+            })
+            .collect()
+    };
+    Some(DiffIndex {
+        current: record
+            .get("SHA256-Current")?
+            .split_whitespace()
+            .next()?
+            .to_owned(),
+        history: lines(record.get("SHA256-History")?),
+        patches: record
+            .get("SHA256-Patches")
+            .map_or_else(Vec::new, |value| lines(value)),
+        downloads: record
+            .get("SHA256-Download")
+            .map_or_else(Vec::new, |value| lines(value)),
+    })
+}
+
+enum Edit {
+    Add {
+        after: usize,
+        lines: Vec<String>,
+    },
+    Change {
+        start: usize,
+        end: usize,
+        lines: Vec<String>,
+    },
+    Delete {
+        start: usize,
+        end: usize,
+    },
+}
+
+fn parse_patch(text: &str) -> Result<Vec<Edit>> {
+    let mut edits = Vec::new();
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let command = line.trim_end_matches('\n');
+        if command.is_empty() {
+            continue;
+        }
+        let (range, op) = command.split_at(command.len() - 1);
+        let op = op.as_bytes()[0];
+        let (start, end) = match range.split_once(',') {
+            Some((start, end)) => (start.parse::<usize>()?, end.parse::<usize>()?),
+            None => (range.parse::<usize>()?, range.parse::<usize>()?),
+        };
+        if end < start {
+            return Err("patch line range is reversed".into());
+        }
+        match op {
+            b'a' | b'c' => {
+                let mut added = Vec::new();
+                loop {
+                    let Some(data) = lines.next() else {
+                        return Err("patch data is unterminated".into());
+                    };
+                    if data.trim_end_matches('\n') == "." {
+                        break;
+                    }
+                    added.push(data.to_owned());
+                }
+                edits.push(if op == b'a' {
+                    Edit::Add {
+                        after: start,
+                        lines: added,
+                    }
+                } else {
+                    Edit::Change {
+                        start,
+                        end,
+                        lines: added,
+                    }
+                });
+            }
+            b'd' => edits.push(Edit::Delete { start, end }),
+            _ => return Err("unknown patch command".into()),
+        }
+    }
+    Ok(edits)
+}
+
+/// Applies an `ed`-style patch whose hunks are ordered from the end of the
+/// file, as Debian's index diffs are.
+fn apply_patch(old: &str, patch: &str) -> Result<String> {
+    let mut edits = parse_patch(patch)?;
+    edits.sort_by_key(|edit| match edit {
+        Edit::Add { after, .. } => *after,
+        Edit::Change { start, .. } | Edit::Delete { start, .. } => *start,
+    });
+    let mut lines: Vec<String> = old.split_inclusive('\n').map(str::to_owned).collect();
+    for edit in edits.into_iter().rev() {
+        match edit {
+            Edit::Add {
+                after,
+                lines: added,
+            } => {
+                if after > lines.len() {
+                    return Err("patch adds after the end of the index".into());
+                }
+                lines.splice(after..after, added);
+            }
+            Edit::Change {
+                start,
+                end,
+                lines: added,
+            } => {
+                if start == 0 || end > lines.len() {
+                    return Err("patch changes lines outside the index".into());
+                }
+                lines.splice(start - 1..end, added);
+            }
+            Edit::Delete { start, end } => {
+                if start == 0 || end > lines.len() {
+                    return Err("patch deletes lines outside the index".into());
+                }
+                lines.splice(start - 1..end, []);
+            }
+        }
+    }
+    Ok(lines.concat())
 }
 
 fn update_lock(cache: &Path) -> Result<File> {
@@ -1162,6 +1529,97 @@ pub fn download(cache: &Path, target: &str, output_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applies_ed_style_index_patches() -> Result<()> {
+        // Hunks arrive from the end of the file, as Debian's diffs are written.
+        assert_eq!(apply_patch("a\nb\nc\nd\n", "4d\n2c\nB\n.\n")?, "a\nB\nc\n");
+        assert_eq!(
+            apply_patch("a\nb\nc\n", "3a\nD\nE\n.\n1c\nA\n.\n")?,
+            "A\nb\nc\nD\nE\n"
+        );
+        assert_eq!(apply_patch("a\nb\n", "1,2d\n")?, "");
+        assert!(apply_patch("a\n", "9d\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selects_a_single_hop_patch_from_a_diff_index() -> Result<()> {
+        let old = "a\nb\nc\n";
+        let old_hash = sha256_bytes(old.as_bytes())?;
+        let text = format!(
+            "SHA256-Current: {}\n 29137603\nSHA256-History:\n {old_hash} 6 2024-01-01.1\nSHA256-Patches:\n {} 12 2024-01-01.1\nSHA256-Download:\n {} 20 2024-01-01.1.gz\n",
+            "c".repeat(64),
+            "d".repeat(64),
+            "e".repeat(64)
+        );
+        let index = parse_diff_index(&text).ok_or("diff index did not parse")?;
+        let patch = index
+            .patch_for(&old_hash)
+            .ok_or("no patch for the old index")?;
+        assert_eq!(
+            patch.patches.map(|(_, _, name)| name),
+            Some("2024-01-01.1".to_owned())
+        );
+        assert_eq!(
+            patch.download.map(|(_, _, name)| name),
+            Some("2024-01-01.1.gz".to_owned())
+        );
+        assert!(index.patch_for(&"f".repeat(64)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn patches_an_index_from_a_single_hop_diff() -> Result<()> {
+        let scratch = Scratch::new(&std::env::temp_dir())?;
+        let old = "a\nb\nc\n";
+        let new = "a\nB\nc\nD\n";
+        // The patch hunks run from the end of the file, as ed scripts do.
+        let patch = "3a\nD\n.\n2c\nB\n.\n";
+        let (old_hash, new_hash, patch_hash) = (
+            sha256_bytes(old.as_bytes())?,
+            sha256_bytes(new.as_bytes())?,
+            sha256_bytes(patch.as_bytes())?,
+        );
+        let diff = format!(
+            "SHA256-Current: {new_hash} {}\nSHA256-History:\n {old_hash} {} 2024-01-01.1\nSHA256-Patches:\n {patch_hash} {} 2024-01-01.1\n",
+            new.len(),
+            old.len(),
+            patch.len()
+        );
+        let diff_hash = sha256_bytes(diff.as_bytes())?;
+        let root = scratch.path.join("repo/main/binary-amd64/Packages.diff");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("Index"), &diff)?;
+        fs::write(root.join("2024-01-01.1"), patch)?;
+        let bundle = scratch.path.join("old-bundle");
+        fs::write(&bundle, old)?;
+        let job = IndexJob {
+            number: 1,
+            prefix: format!("file://{}", scratch.path.join("repo").display()),
+            by_hash: false,
+            index: FileInfo::new(
+                "main/binary-amd64/Packages",
+                &new.len().to_string(),
+                &new_hash,
+            )?,
+            diff_index: Some(FileInfo::new(
+                "main/binary-amd64/Packages.diff/Index",
+                &diff.len().to_string(),
+                &diff_hash,
+            )?),
+            previous: Some(FileInfo::new(
+                "main/binary-amd64/Packages",
+                &old.len().to_string(),
+                &old_hash,
+            )?),
+        };
+        let blocks = HashMap::from([(old_hash.clone(), (0, old.len() as u64))]);
+        let text = patched_index(&job, &scratch.path, Some(&blocks), &bundle)?
+            .ok_or("the patch was not applied")?;
+        assert_eq!(text, new);
+        Ok(())
+    }
 
     #[test]
     fn reusable_block_must_match_the_freshly_signed_digest() -> Result<()> {

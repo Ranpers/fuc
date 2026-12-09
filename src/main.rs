@@ -250,16 +250,12 @@ fn dispatch() -> Result<()> {
             _ => break,
         }
     }
-    let refresh = matches!(arguments.as_slice(), ["update"]);
-    let cache = || {
-        cache
-            .clone()
-            .map_or_else(|| repo::default_cache(!refresh), Ok)
-    };
+    let cache = || cache.clone().map_or_else(repo::default_cache, Ok);
     let root = Path::new("/");
     match arguments.as_slice() {
         [] | ["-h" | "--help"] => out!("{HELP}")?,
         ["-V" | "--version"] => outln!("fuc {}", env!("CARGO_PKG_VERSION"))?,
+
         ["update"] => {
             let cache = cache()?;
             repo::update(&cache)?;
