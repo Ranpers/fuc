@@ -662,6 +662,65 @@ pub fn query(target: Option<&str>, root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Lists packages dpkg still knows about, with their unfinished state and
+/// installation marks.
+pub fn list(prefix: Option<&str>, root: &Path) -> Result<()> {
+    let snapshot = Snapshot::read(root)?;
+    for line in listed(&snapshot, prefix)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn listed(snapshot: &Snapshot, prefix: Option<&str>) -> Result<Vec<String>> {
+    let automatic: HashSet<&str> = snapshot.automatic.split_whitespace().collect();
+    let mut lines = Vec::new();
+    for record in records(&snapshot.status) {
+        let (Some(name), Some(arch), Some(status)) = (
+            record.get("Package").copied(),
+            record.get("Architecture").copied(),
+            record.get("Status"),
+        ) else {
+            continue;
+        };
+        if prefix.is_some_and(|prefix| !name.starts_with(prefix)) {
+            continue;
+        }
+        let mut words = status.split_whitespace();
+        let Some(selection) = words.next() else {
+            continue;
+        };
+        let Some(state) = words.nth(1) else {
+            continue;
+        };
+        if state == "not-installed" {
+            continue;
+        }
+        let mut label = format!("{name}:{arch}");
+        if let Some(version) = record.get("Version").filter(|version| !version.is_empty()) {
+            label.push('=');
+            label.push_str(version);
+        }
+        let mut flags = Vec::new();
+        if state != "installed" {
+            flags.push(state);
+        }
+        if is_automatic(name, arch, &automatic, &snapshot.native) {
+            flags.push("automatic");
+        }
+        if selection == "hold" {
+            flags.push("hold");
+        }
+        if flags.is_empty() {
+            lines.push(label);
+        } else {
+            lines.push(format!("{label} [{}]", flags.join(", ")));
+        }
+    }
+    lines.sort();
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +771,34 @@ mod tests {
             graph
                 .unreachable(&automatic, &HashSet::from(["lib-foo"]), "amd64")
                 .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lists_installed_packages_with_marks_and_prefix() -> Result<()> {
+        let status = record("aa-app", "Description: app")
+            + &record("aa-lib", "")
+            + &record("aa-held", "").replace("Status: install", "Status: hold")
+            + "Package: aa-gone\nStatus: deinstall ok config-files\nArchitecture: amd64\nVersion: 1\n\n";
+        let snapshot = Snapshot {
+            status,
+            native: "amd64".to_owned(),
+            policy: String::new(),
+            automatic: "aa-lib".to_owned(),
+        };
+        assert_eq!(
+            listed(&snapshot, None)?,
+            [
+                "aa-app:amd64=2",
+                "aa-gone:amd64=1 [config-files]",
+                "aa-held:amd64=2 [hold]",
+                "aa-lib:amd64=2 [automatic]",
+            ]
+        );
+        assert_eq!(
+            listed(&snapshot, Some("aa-l"))?,
+            ["aa-lib:amd64=2 [automatic]"]
         );
         Ok(())
     }

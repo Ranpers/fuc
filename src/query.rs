@@ -300,12 +300,126 @@ pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lists the relationship groups of a record in a stable field order.
+fn relationships(record: &crate::control::Record<'_>) -> Vec<(&'static str, String)> {
+    let mut result = Vec::new();
+    for field in [
+        "Pre-Depends",
+        "Depends",
+        "Recommends",
+        "Suggests",
+        "Conflicts",
+        "Breaks",
+        "Replaces",
+        "Provides",
+    ] {
+        let Some(value) = record.get(field) else {
+            continue;
+        };
+        for group in value.split(',') {
+            let group = group.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !group.is_empty() {
+                result.push((field, group));
+            }
+        }
+    }
+    result
+}
+
+fn print_relationships(relationships: &[(&str, String)]) {
+    for (field, group) in relationships {
+        println!("  {field}: {group}");
+    }
+}
+
+/// Prints the relationships of an installed package, or of the best available
+/// version when the package is not installed.
+pub fn depends(cache: &Path, target: &str) -> Result<()> {
+    let (name, arch) = split_package(target)?;
+    let native = repo::native_arch()?;
+    let status = fs::read_to_string(Path::new("/").join(STATUS_PATH))?;
+    for record in crate::control::records_named(&status, name) {
+        let Some(record_arch) = record.get("Architecture").copied() else {
+            continue;
+        };
+        if !arch_matches(&native, arch, record_arch) {
+            continue;
+        }
+        let installed = record
+            .get("Status")
+            .is_some_and(|status| status.ends_with(" ok installed"));
+        if !installed {
+            continue;
+        }
+        let version = record.get("Version").copied().unwrap_or_default();
+        println!("{name}:{record_arch}={version} [installed]");
+        print_relationships(&relationships(&record));
+        return Ok(());
+    }
+    let policy = Policy::load()?;
+    let watermark = crate::trust::Watermark::load(cache)?;
+    let work = Scratch::new(&std::env::temp_dir())?;
+    struct Candidate {
+        priority: i32,
+        version: String,
+        arch: String,
+        suite: String,
+        relationships: Vec<(&'static str, String)>,
+    }
+    let mut selected: Option<Candidate> = None;
+    repo::visit_indexes(
+        cache,
+        &work.path,
+        &native,
+        &watermark,
+        &mut |text, source| {
+            policy.prepare(text, Some(&source.origin))?;
+            for record in crate::control::records_named(text, name) {
+                let record_arch = field(&record, "Architecture")?;
+                if !arch_matches(&native, arch, record_arch) {
+                    continue;
+                }
+                let version = field(&record, "Version")?;
+                let priority = policy.priority(&record, Some(&source.origin), &native)?;
+                if priority <= 0 {
+                    continue;
+                }
+                let better = selected.as_ref().is_none_or(|current| {
+                    compare(priority, version, current.priority, &current.version).is_gt()
+                });
+                if !better {
+                    continue;
+                }
+                selected = Some(Candidate {
+                    priority,
+                    version: version.to_owned(),
+                    arch: record_arch.to_owned(),
+                    suite: source.suite.to_string(),
+                    relationships: relationships(&record),
+                });
+            }
+            Ok(())
+        },
+    )?;
+    let Some(candidate) = selected else {
+        return Err(format!(
+            "{target} is neither installed nor available in the supported repository indexes"
+        )
+        .into());
+    };
+    println!(
+        "{name}:{}={} [{}]",
+        candidate.arch, candidate.version, candidate.suite
+    );
+    print_relationships(&candidate.relationships);
+    Ok(())
+}
+
 struct Upgrade<'a> {
     current: Row<'a>,
     candidate: Row<'a>,
     state: &'static str,
 }
-
 fn upgrades<'a>(
     body: &'a str,
     status: &'a str,
@@ -460,5 +574,21 @@ mod tests {
             [("aa-held", "2", "hold"), ("aa-normal", "3", "candidate")]
         );
         Ok(())
+    }
+
+    #[test]
+    fn renders_dependency_groups_in_field_order() {
+        let text = "Package: demo\nPre-Depends: bootstrap\nDepends: a, b | c (>= 2)\nRecommends: d\nProvides: v\n";
+        let record = records(text).next().unwrap();
+        assert_eq!(
+            relationships(&record),
+            [
+                ("Pre-Depends", "bootstrap".to_owned()),
+                ("Depends", "a".to_owned()),
+                ("Depends", "b | c (>= 2)".to_owned()),
+                ("Recommends", "d".to_owned()),
+                ("Provides", "v".to_owned()),
+            ]
+        );
     }
 }

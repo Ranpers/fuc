@@ -41,6 +41,7 @@ Usage: fuc [--cache DIR] COMMAND
 
   update                         Fetch and verify configured package indexes
   search PREFIX                  List up to 100 packages with names matching PREFIX
+  list [PREFIX]                  List installed packages with their marks and states
   policy PACKAGE                 Show available versions and pin priorities
   download PACKAGE[=VERSION] [DIR]
                                  Download and verify a .deb
@@ -63,6 +64,7 @@ Usage: fuc [--cache DIR] COMMAND
   repair [--with-deps] [--plan | --plan-out FILE | --apply]
                                  Resume configuration of unpacked packages
   why PACKAGE                    Show installed reverse dependencies
+  depends PACKAGE                Show the relationships of an installed or available package
   orphans                        List automatically installed packages that are no longer required
   remove PACKAGE... [--purge] [--plan-out FILE | --apply]
                                  Preview, save, or apply a removal
@@ -225,7 +227,10 @@ fn dispatch() -> Result<()> {
             }
         }
         ["search", prefix] => query::search(&cache()?, prefix)?,
+        ["list"] => system::list(None, root)?,
+        ["list", prefix] => system::list(Some(prefix), root)?,
         ["policy", package] => query::package_policy(&cache()?, package)?,
+        ["depends", package] => query::depends(&cache()?, package)?,
         ["download", package] => repo::download(&cache()?, package, Path::new("."))?,
         ["download", package, output] => repo::download(&cache()?, package, Path::new(output))?,
         ["install", arguments @ ..] => {
