@@ -49,6 +49,7 @@ pub fn package_records(text: &str) -> impl Iterator<Item = Record<'_>> {
                     | "Essential"
                     | "Protected"
                     | "Priority"
+                    | "Description"
             )
         },
     )

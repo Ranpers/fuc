@@ -18,7 +18,7 @@ const MAX_QUERY: u64 = 32 * 1024 * 1024;
 const FORMAT: &str = "fuc-query-index";
 /// Column names of a query row, checked as a schema so an index written by an
 /// incompatible fuc is rebuilt instead of being misread.
-const COLUMNS: &str = "name,arch,version,suite,priority,repository,source,phased";
+const COLUMNS: &str = "name,arch,version,suite,priority,repository,source,phased,synopsis";
 
 struct Identity<'a> {
     native: &'a str,
@@ -36,6 +36,7 @@ struct Row<'a> {
     repository: &'a str,
     source: &'a str,
     phased: Option<u32>,
+    synopsis: &'a str,
 }
 
 fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
@@ -55,6 +56,7 @@ fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
                 "-" => None,
                 value => Some(value.parse().ok()?),
             },
+            synopsis: fields.next()?,
         };
         fields.next().is_none().then_some(row)
     })
@@ -181,6 +183,7 @@ fn build_index<'a>(
         priority: i32,
         source: String,
         phased: Option<u32>,
+        synopsis: String,
     }
     let mut entries: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     let validity = repo::visit_indexes(
@@ -226,6 +229,10 @@ fn build_index<'a>(
                         priority,
                         source: source_name.to_owned(),
                         phased,
+                        synopsis: record
+                            .get("Description")
+                            .and_then(|description| description.lines().next())
+                            .map_or_else(String::new, |line| line.trim().replace('\t', " ")),
                     });
                 }
             }
@@ -241,7 +248,7 @@ fn build_index<'a>(
         for entry in versions {
             writeln!(
                 &mut body,
-                "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 entry.arch,
                 entry.version,
                 entry.suite,
@@ -250,7 +257,8 @@ fn build_index<'a>(
                 entry.source,
                 entry
                     .phased
-                    .map_or_else(|| "-".to_owned(), |value| value.to_string())
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                entry.synopsis
             )?;
         }
     }
@@ -285,13 +293,13 @@ pub fn warm(cache: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn search(cache: &Path, prefix: &str) -> Result<()> {
+pub fn search(cache: &Path, needle: &str) -> Result<()> {
     let body = load(cache, &repo::native_arch()?, &Policy::load()?)?;
+    let needle = needle.to_lowercase();
     let mut previous = None;
     for row in rows(&body)
-        .skip_while(|row| row.name < prefix)
-        .take_while(|row| row.name.starts_with(prefix))
         .filter(|row| row.priority > 0)
+        .filter(|row| matches(row, &needle))
         .filter(|row| {
             if previous == Some(row.name) {
                 return false;
@@ -301,9 +309,126 @@ pub fn search(cache: &Path, prefix: &str) -> Result<()> {
         })
         .take(100)
     {
-        outln!("{}:{} {} [{}]", row.name, row.arch, row.version, row.suite)?;
+        if row.synopsis.is_empty() {
+            outln!("{}:{} {} [{}]", row.name, row.arch, row.version, row.suite)?;
+        } else {
+            outln!(
+                "{}:{} {} [{}] - {}",
+                row.name,
+                row.arch,
+                row.version,
+                row.suite,
+                row.synopsis
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Matches the name or the description synopsis, ignoring case.
+fn matches(row: &Row<'_>, needle: &str) -> bool {
+    row.name.to_lowercase().contains(needle) || row.synopsis.to_lowercase().contains(needle)
+}
+
+const SHOW_FIELDS: [&str; 21] = [
+    "Package",
+    "Source",
+    "Version",
+    "Architecture",
+    "Essential",
+    "Protected",
+    "Priority",
+    "Section",
+    "Installed-Size",
+    "Maintainer",
+    "Multi-Arch",
+    "Pre-Depends",
+    "Depends",
+    "Recommends",
+    "Suggests",
+    "Conflicts",
+    "Breaks",
+    "Replaces",
+    "Provides",
+    "Homepage",
+    "Description",
+];
+
+fn show_fields(record: &crate::control::Record<'_>) -> Vec<(&'static str, String)> {
+    SHOW_FIELDS
+        .iter()
+        .filter_map(|&field| record.get(field).map(|value| (field, value.to_string())))
+        .collect()
+}
+
+struct Shown {
+    priority: i32,
+    version: String,
+    fields: Vec<(&'static str, String)>,
+}
+
+fn print_fields(fields: &[(&'static str, String)]) -> Result<()> {
+    for (field, value) in fields {
+        outln!("{field}: {value}")?;
+    }
+    Ok(())
+}
+
+/// Prints the installed control fields, or the best available version when
+/// the package is not installed.
+pub fn show(cache: &Path, target: &str) -> Result<()> {
+    let (name, requested_arch) = split_package(target)?;
+    let native = repo::native_arch()?;
+    let status = fs::read_to_string(Path::new("/").join(STATUS_PATH))?;
+    let relevant = |arch: &str| arch_matches(&native, requested_arch, arch);
+    for record in crate::control::records_named(&status, name) {
+        let arch = field(&record, "Architecture")?;
+        if relevant(arch) && field(&record, "Status")?.ends_with(" ok installed") {
+            return print_fields(&show_fields(&record));
+        }
+    }
+    let policy = Policy::load()?;
+    let watermark = crate::trust::Watermark::load(cache)?;
+    let work = Scratch::new(&std::env::temp_dir())?;
+    let mut selected: Option<Shown> = None;
+    repo::visit_indexes(
+        cache,
+        &work.path,
+        &native,
+        &watermark,
+        &mut |text, source| {
+            policy.prepare(text, Some(&source.origin))?;
+            for record in crate::control::records_named(text, name) {
+                let record_arch = field(&record, "Architecture")?;
+                if !relevant(record_arch) {
+                    continue;
+                }
+                let version = field(&record, "Version")?;
+                let priority = policy.priority(&record, Some(&source.origin), &native)?;
+                if priority <= 0 {
+                    continue;
+                }
+                let better = selected.as_ref().is_none_or(|current| {
+                    compare(priority, version, current.priority, &current.version).is_gt()
+                });
+                if better {
+                    selected = Some(Shown {
+                        priority,
+                        version: version.to_owned(),
+                        fields: show_fields(&record),
+                    });
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let Some(shown) = selected else {
+        return Err(format!(
+            "{target} is neither installed nor available in the supported repository indexes"
+        )
+        .into());
+    };
+    print_fields(&shown.fields)
 }
 
 pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
@@ -527,6 +652,7 @@ fn upgrades<'a>(
             repository: "",
             source: "",
             phased: None,
+            synopsis: "",
         };
         if installed
             .insert(name, (row, selection == Some("hold")))
@@ -652,9 +778,9 @@ mod tests {
             )
         };
         let status = installed("aa-held", "hold") + &installed("aa-normal", "install");
-        let body = "aa-held\tamd64\t2\ttrixie\t500\trepo\taa-held\t-\n\
-                    aa-normal\tamd64\t3\ttrixie\t500\trepo\taa-normal\t-\n\
-                    aa-uninstalled\tamd64\t2\ttrixie\t500\trepo\taa-uninstalled\t-\n";
+        let body = "aa-held\tamd64\t2\ttrixie\t500\trepo\taa-held\t-\ttext\n\
+                    aa-normal\tamd64\t3\ttrixie\t500\trepo\taa-normal\t-\ttext\n\
+                    aa-uninstalled\tamd64\t2\ttrixie\t500\trepo\taa-uninstalled\t-\ttext\n";
         let results = upgrades(body, &status, "amd64", &Policy::default(), None)?;
         let found: Vec<_> = results
             .iter()
@@ -714,7 +840,7 @@ mod tests {
         let status =
             "Package: aa-live\nVersion: 1\nArchitecture: amd64\nStatus: install ok installed\n\n";
         let deferred = format!(
-            "aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{}\n",
+            "aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{}\ttext\n",
             placement - 1
         );
         let results = upgrades(
@@ -731,7 +857,7 @@ mod tests {
             Some(expected.as_str())
         );
         let included = format!(
-            "aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{}\n",
+            "aa-live\tamd64\t2\ttrixie\t500\trepo\taa-live\t{}\ttext\n",
             placement + 1
         );
         let results = upgrades(

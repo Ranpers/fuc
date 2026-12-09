@@ -85,7 +85,7 @@ This mode follows pin priorities and holds. It can add missing dependencies and 
 
 Run `fuc why PACKAGE` to see which installed packages depend on it and which alternatives already satisfy those dependencies. Use `fuc orphans` to list automatically installed packages that are no longer required. Package names can be qualified as `name:arch` where needed.
 
-`fuc list [PREFIX]` lists installed packages with their marks and any unfinished dpkg state. `fuc depends PACKAGE` prints the declared relationships of an installed package, or of the best available version when it is not installed.
+`fuc list [PREFIX]` lists installed packages with their marks and any unfinished dpkg state. `fuc search TEXT` matches package names and description summaries, ignoring case. `fuc show PACKAGE` prints the control fields of the installed version, or of the best available version when the package is not installed, including the full description. `fuc depends PACKAGE` prints the declared relationships of an installed package, or of the best available version when it is not installed.
 
 ```sh
 fuc remove jq --with-new-orphans --plan-out jq.remove

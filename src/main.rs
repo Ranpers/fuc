@@ -86,6 +86,7 @@ Usage: fuc [--cache DIR] [--no-install-recommends] [--phased MODE] COMMAND
                                  Resume configuration of unpacked packages
   why PACKAGE                    Show installed reverse dependencies
   depends PACKAGE                Show the relationships of an installed or available package
+  show PACKAGE                   Show the control fields of an installed or available package
   orphans                        List automatically installed packages that are no longer required
   remove PACKAGE... [--purge] [--plan-out FILE | --apply]
                                  Preview, save, or apply a removal
@@ -271,6 +272,7 @@ fn dispatch() -> Result<()> {
         ["list", prefix] => system::list(Some(prefix), root)?,
         ["policy", package] => query::package_policy(&cache()?, package)?,
         ["depends", package] => query::depends(&cache()?, package)?,
+        ["show", package] => query::show(&cache()?, package)?,
         ["download", package] => repo::download(&cache()?, package, Path::new("."))?,
         ["download", package, output] => repo::download(&cache()?, package, Path::new(output))?,
         ["install", arguments @ ..] => {
