@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::{Result, Scratch, sha256_bytes};
 
 const WATERMARK: &str = "release-watermark";
-const FORMAT: &str = "fuc-release-watermark-v1";
+const FORMAT: &str = "fuc-release-watermark";
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 1024;
 

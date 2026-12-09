@@ -16,8 +16,8 @@ use crate::{Result, Scratch, capture, command, launch_error, sha256_file, sha256
 const RELEASE_MAX: u64 = 1024 * 1024;
 const INDEX_MAX: u64 = 48 * 1024 * 1024;
 const UNPACKED_MAX: u64 = 192 * 1024 * 1024;
-pub const INDEX_BUNDLE: &str = "indexes-v1";
-const BUNDLE_MAGIC: &[u8; 8] = b"FUCIDX2\n";
+pub const INDEX_BUNDLE: &str = "indexes";
+const BUNDLE_MAGIC: &[u8] = b"FUCIDX\n";
 const DETACHED: u64 = 1 << 63;
 const BUNDLE_MAX: u64 = 4 * 1024 * 1024 * 1024;
 const COMPARE_MAX: usize = 8 * 1024 * 1024;
@@ -586,9 +586,9 @@ fn read_bundle(
     let file = open_bundle(cache)?;
     let size = file.metadata()?.len();
     let mut bundle = BufReader::new(file);
-    let mut marker = [0; 8];
+    let mut marker = vec![0; BUNDLE_MAGIC.len()];
     bundle.read_exact(&mut marker)?;
-    if &marker == BUNDLE_MAGIC {
+    if marker.as_slice() == BUNDLE_MAGIC {
         let mut layout = [0; 64];
         bundle.read_exact(&mut layout)?;
         if layout.as_slice() != sources.layout()?.as_bytes() {

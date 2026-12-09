@@ -38,15 +38,15 @@ impl Operation {
 
     pub const fn format(self) -> &'static str {
         match self {
-            Self::Install => "fuc-install-plan-v1",
-            Self::LocalInstall => "fuc-local-install-plan-v1",
-            Self::Remove => "fuc-remove-plan-v1",
-            Self::Purge => "fuc-purge-plan-v1",
-            Self::Autoremove => "fuc-autoremove-plan-v1",
-            Self::AutoremovePurge => "fuc-autoremove-purge-plan-v1",
-            Self::Upgrade => "fuc-upgrade-plan-v1",
-            Self::FullUpgrade => "fuc-full-upgrade-plan-v1",
-            Self::Repair => "fuc-repair-plan-v1",
+            Self::Install => "fuc-install-plan",
+            Self::LocalInstall => "fuc-local-install-plan",
+            Self::Remove => "fuc-remove-plan",
+            Self::Purge => "fuc-purge-plan",
+            Self::Autoremove => "fuc-autoremove-plan",
+            Self::AutoremovePurge => "fuc-autoremove-purge-plan",
+            Self::Upgrade => "fuc-upgrade-plan",
+            Self::FullUpgrade => "fuc-full-upgrade-plan",
+            Self::Repair => "fuc-repair-plan",
         }
     }
 }
@@ -180,7 +180,7 @@ impl Journal {
             .open(&path)?;
         writeln!(
             &mut file,
-            "fuc-{name}-journal-v1\nbegin-plan\n{document}end-plan"
+            "fuc-{name}-journal\nbegin-plan\n{document}end-plan"
         )?;
         file.sync_all()?;
         File::open(directory)?.sync_all()?;

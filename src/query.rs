@@ -13,9 +13,9 @@ use crate::repo::{self, INDEX_BUNDLE, ScanValidity};
 use crate::system::STATUS_PATH;
 use crate::{Result, Scratch, capture, command, sha256_bytes};
 
-const QUERY_FILE: &str = "query-index-v2";
+const QUERY_FILE: &str = "query-index";
 const MAX_QUERY: u64 = 32 * 1024 * 1024;
-const FORMAT: &str = "fuc-query-index-v2";
+const FORMAT: &str = "fuc-query-index";
 
 struct Identity<'a> {
     native: &'a str,

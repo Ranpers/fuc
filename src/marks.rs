@@ -10,9 +10,9 @@ use crate::system::{STATUS_PATH, dpkg};
 use crate::transaction::{FrontendLock, status_versions};
 use crate::{Result, Scratch, capture, root_required};
 
-const STORE: &str = "var/lib/fuc/auto-installed-v1";
+const STORE: &str = "var/lib/fuc/auto-installed";
 const LEGACY: &str = "var/lib/apt/extended_states";
-const FORMAT: &str = "fuc-auto-installed-v1";
+const FORMAT: &str = "fuc-auto-installed";
 
 #[derive(Default)]
 pub struct Marks {
