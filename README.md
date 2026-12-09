@@ -58,6 +58,17 @@ The check reports unfinished dpkg states and unmet `Depends` and `Pre-Depends`. 
 
 The exit status is `0` when the check finds no issues and `1` when it finds a problem or cannot complete the check.
 
+### Resume an interrupted installation
+
+Use `fuc repair` to preview configuration of packages that are already unpacked or half-configured. The plan groups packages by dependency order and lists the issues it expects to remain.
+
+```sh
+fuc repair --plan-out repair.plan
+sudo fuc apply repair.plan
+```
+
+Repair works offline using the packages already on disk. It leaves held packages, packages selected for removal, and packages that need reinstallation for separate handling. It also sets aside packages blocked by missing dependencies or a `Breaks` relationship, so unrelated packages can still be configured. Applying a plan rechecks the dpkg state under the frontend lock, configures the listed packages, and checks the result. dpkg can process triggers during configuration. If problems remain afterward, the command reports them and exits with status `1`.
+
 ### Inspect and remove packages
 
 Run `fuc why PACKAGE` to see which installed packages depend on it and which alternatives already satisfy those dependencies. Use `fuc orphans` to list automatically installed packages that are no longer required. Package names can be qualified as `name:arch` where needed.

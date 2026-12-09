@@ -138,7 +138,9 @@ impl<'a> SavedPlan<'a> {
                     _ => return Err("invalid full-upgrade removal mode".into()),
                 },
             },
-            Operation::Remove => return Err("expected an install or upgrade plan".into()),
+            Operation::Remove | Operation::Repair => {
+                return Err("expected an install or upgrade plan".into());
+            }
         };
         request.check()?;
         let native = header(&mut lines, "architecture")?.to_owned();

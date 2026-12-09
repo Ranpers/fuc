@@ -13,6 +13,7 @@ mod plan_file;
 mod policy;
 mod query;
 mod remove;
+mod repair;
 mod repo;
 mod solver;
 mod system;
@@ -58,6 +59,8 @@ Usage: fuc [--cache DIR] COMMAND
   mark showauto | showmanual | showhold
   apply FILE                     Validate and apply a saved transaction plan
   check                          Report unfinished packages and unmet dependencies
+  repair [--plan | --plan-out FILE | --apply]
+                                 Resume configuration of unpacked packages
   why PACKAGE                    Show installed reverse dependencies
   orphans                        List automatically installed packages that are no longer required
   remove PACKAGE [--plan-out FILE | --apply]
@@ -276,10 +279,21 @@ fn dispatch() -> Result<()> {
                 | Operation::Upgrade
                 | Operation::FullUpgrade => install::apply(&cache()?, &file)?,
                 Operation::Remove => remove::apply(&file, root)?,
+                Operation::Repair => repair::apply(&file, root)?,
             }
         }
         ["why", package] => system::query(Some(package), root)?,
         ["check"] => check::run(root)?,
+        ["repair"] | ["repair", "--plan"] => repair::run(Action::Preview, root)?,
+        ["repair", "--plan-out", file] | ["repair", "--plan", "--plan-out", file]
+            if !file.starts_with("--") =>
+        {
+            repair::run(Action::Save(Path::new(file)), root)?
+        }
+        ["repair", "--apply"] => {
+            root_required()?;
+            repair::run(Action::Apply, root)?;
+        }
         ["mark", mode, packages @ ..] => marks::dispatch(mode, packages, root)?,
         ["orphans"] => system::query(None, root)?,
         ["remove", package, options @ ..] => remove::dispatch(package, options, root)?,

@@ -15,6 +15,7 @@ pub enum Operation {
     Remove,
     Upgrade,
     FullUpgrade,
+    Repair,
 }
 
 impl Operation {
@@ -25,6 +26,7 @@ impl Operation {
             Self::Remove => "remove",
             Self::Upgrade => "upgrade",
             Self::FullUpgrade => "full-upgrade",
+            Self::Repair => "repair",
         }
     }
 
@@ -35,6 +37,7 @@ impl Operation {
             Self::Remove => "fuc-remove-plan-v1",
             Self::Upgrade => "fuc-upgrade-plan-v1",
             Self::FullUpgrade => "fuc-full-upgrade-plan-v1",
+            Self::Repair => "fuc-repair-plan-v1",
         }
     }
 }
@@ -65,6 +68,7 @@ impl PlanFile {
             Operation::Remove,
             Operation::Upgrade,
             Operation::FullUpgrade,
+            Operation::Repair,
         ]
         .into_iter()
         .find(|operation| format == Some(operation.format()))

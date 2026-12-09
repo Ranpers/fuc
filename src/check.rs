@@ -6,12 +6,13 @@ use crate::control::{Atom, Record, architecture, field, package_records, virtual
 use crate::system::dpkg;
 use crate::{Result, capture, command};
 
-struct Package<'a> {
+pub struct Package<'a> {
     record: Record<'a>,
     name: &'a str,
     arch: Option<&'a str>,
     version: Option<&'a str>,
     state: &'a str,
+    selection: &'a str,
     reinstreq: bool,
 }
 
@@ -20,7 +21,7 @@ impl<'a> Package<'a> {
         let name = field(&record, "Package")?;
         let status = field(&record, "Status")?;
         let mut words = status.split_whitespace();
-        let (Some(_selection), Some(flag), Some(state), None) =
+        let (Some(selection), Some(flag), Some(state), None) =
             (words.next(), words.next(), words.next(), words.next())
         else {
             return Err(format!("invalid dpkg status for {name}: {status}").into());
@@ -43,11 +44,12 @@ impl<'a> Package<'a> {
             arch,
             version,
             state,
+            selection,
             reinstreq,
         }))
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match (self.arch, self.version) {
             (Some(arch), Some(version)) => format!("{}:{arch}={version}", self.name),
             (Some(arch), None) => format!("{}:{arch}", self.name),
@@ -70,12 +72,45 @@ impl<'a> Package<'a> {
         issues
     }
 
-    fn configured(&self) -> bool {
+    pub fn configured(&self) -> bool {
         // dpkg can use a configured package with its own triggers still pending.
         matches!(self.state, "installed" | "triggers-pending")
             && !self.reinstreq
             && self.arch.is_some()
             && self.version.is_some()
+    }
+
+    pub fn pending_configuration(&self) -> bool {
+        matches!(self.state, "unpacked" | "half-configured")
+            && self.selection == "install"
+            && self.issues().is_empty()
+    }
+
+    pub fn key(&self) -> String {
+        match self.arch {
+            Some(arch) if arch != "all" => format!("{}:{arch}", self.name),
+            _ => self.name.to_owned(),
+        }
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version
+    }
+
+    fn state_issue(&self) -> Option<String> {
+        let mut issues = self.issues();
+        if matches!(self.state, "unpacked" | "half-configured") && self.selection != "install" {
+            issues.push(match self.selection {
+                "hold" => "held",
+                "deinstall" | "purge" => "selected for removal",
+                _ => "not selected for installation",
+            });
+        }
+        if self.state == "installed" && issues.is_empty() {
+            return None;
+        }
+        issues.insert(0, self.state);
+        Some(format!("{} [{}]", self.label(), issues.join(", ")))
     }
 }
 
@@ -92,14 +127,21 @@ struct DependencyIssue {
     details: Vec<String>,
 }
 
-#[derive(Default)]
-struct Report {
-    package_states: Vec<String>,
-    dependencies: Vec<DependencyIssue>,
+pub struct Requirement<'a> {
+    pub field: &'static str,
+    relation: &'a str,
+    alternatives: Vec<(&'a str, Atom<'a>)>,
 }
 
-impl Report {
-    fn read(data: &str, native: &str) -> Result<Self> {
+pub struct Database<'a> {
+    native: &'a str,
+    pub packages: Vec<Package<'a>>,
+    pub requirements: Vec<Vec<Requirement<'a>>>,
+    providers: HashMap<&'a str, Vec<Provider<'a>>>,
+}
+
+impl<'a> Database<'a> {
+    pub fn read(data: &'a str, native: &'a str) -> Result<Self> {
         let mut packages = Vec::new();
         for record in package_records(data) {
             if let Some(package) = Package::read(record)? {
@@ -108,21 +150,8 @@ impl Report {
         }
         packages.sort_by_key(|package| (package.name, package.arch));
 
-        let mut report = Self::default();
         let mut providers: HashMap<&str, Vec<Provider<'_>>> = HashMap::new();
         for (id, package) in packages.iter().enumerate() {
-            let issues = package.issues();
-            if package.state != "installed" || !issues.is_empty() {
-                let details = if issues.is_empty() {
-                    package.state.to_owned()
-                } else {
-                    format!("{}, {}", package.state, issues.join(", "))
-                };
-                report
-                    .package_states
-                    .push(format!("{} [{details}]", package.label()));
-            }
-
             providers.entry(package.name).or_default().push(Provider {
                 package: id,
                 version: package.version,
@@ -142,41 +171,194 @@ impl Report {
             }
         }
 
-        for package in &packages {
-            let Some(parent_arch) = package.arch else {
-                continue;
-            };
-            if matches!(
-                package.state,
-                "not-installed" | "config-files" | "half-installed"
-            ) {
-                continue;
-            }
-            for field in ["Pre-Depends", "Depends"] {
-                let Some(relations) = package.record.get(field) else {
-                    continue;
-                };
-                for relation in relations.split(',') {
-                    let details = unmet(relation, parent_arch, native, &packages, &providers)
-                        .map_err(|error| {
-                            format!("{} has invalid {field}: {error}", package.label())
-                        })?;
-                    if let Some(details) = details {
-                        report.dependencies.push(DependencyIssue {
-                            package: package.label(),
+        let requirements = packages
+            .iter()
+            .map(|package| {
+                let mut result = Vec::new();
+                if package.arch.is_none()
+                    || matches!(
+                        package.state,
+                        "not-installed" | "config-files" | "half-installed"
+                    )
+                {
+                    return Ok(result);
+                }
+                for field in ["Pre-Depends", "Depends"] {
+                    let Some(relations) = package.record.get(field) else {
+                        continue;
+                    };
+                    for relation in relations.split(',') {
+                        let alternatives = relation
+                            .split('|')
+                            .map(|alternative| {
+                                Atom::parse(alternative)
+                                    .map(|atom| (alternative, atom))
+                                    .map_err(|error| {
+                                        format!("{} has invalid {field}: {error}", package.label())
+                                    })
+                            })
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        result.push(Requirement {
                             field,
-                            relation: one_line(relation),
-                            details,
+                            relation,
+                            alternatives,
                         });
                     }
                 }
-            }
-        }
-        Ok(report)
+                Ok(result)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            native,
+            packages,
+            requirements,
+            providers,
+        })
     }
 
-    fn write(&self, output: &mut impl Write) -> Result<()> {
-        if self.package_states.is_empty() && self.dependencies.is_empty() {
+    pub fn matching_providers(&self, parent: usize, group: &Requirement<'_>) -> Vec<usize> {
+        let parent_arch = self.packages[parent].arch.unwrap_or(self.native);
+        let mut ids = Vec::new();
+        for (_, atom) in &group.alternatives {
+            for candidate in self.providers.get(atom.name).into_iter().flatten() {
+                let provider = &self.packages[candidate.package];
+                if accepts_architecture(atom, provider, parent_arch, self.native)
+                    && atom.accepts(candidate.version)
+                {
+                    ids.push(candidate.package);
+                }
+            }
+        }
+        ids
+    }
+
+    pub fn configuration_breaks(&self) -> Result<Vec<Vec<String>>> {
+        let mut blocked = vec![Vec::new(); self.packages.len()];
+        for (parent, package) in self.packages.iter().enumerate() {
+            if matches!(package.state, "not-installed" | "config-files") {
+                continue;
+            }
+            let Some(relations) = package.record.get("Breaks") else {
+                continue;
+            };
+            for relation in relations.split(',') {
+                let atom = Atom::parse(relation)
+                    .map_err(|error| format!("{} has invalid Breaks: {error}", package.label()))?;
+                for candidate in self.providers.get(atom.name).into_iter().flatten() {
+                    let target = &self.packages[candidate.package];
+                    if candidate.package == parent
+                        || !target.pending_configuration()
+                        || !atom.accepts(candidate.version)
+                        || (candidate.virtual_package && !atom.accepts(target.version))
+                    {
+                        continue;
+                    }
+                    if !matches!(atom.qualifier, None | Some("any"))
+                        && !accepts_architecture(&atom, target, self.native, self.native)
+                    {
+                        continue;
+                    }
+                    blocked[candidate.package].push(format!(
+                        "{} is blocked by {} (Breaks: {})",
+                        target.label(),
+                        package.label(),
+                        one_line(relation)
+                    ));
+                }
+            }
+        }
+        for reasons in &mut blocked {
+            reasons.sort_unstable();
+            reasons.dedup();
+        }
+        Ok(blocked)
+    }
+
+    fn unmet(
+        &self,
+        parent: usize,
+        group: &Requirement<'_>,
+        ready: impl Fn(usize) -> bool,
+    ) -> Option<DependencyIssue> {
+        let mut details = Vec::new();
+        let parent_arch = self.packages[parent].arch.unwrap_or(self.native);
+        for (alternative, atom) in &group.alternatives {
+            let Some(candidates) = self.providers.get(atom.name) else {
+                details.push(format!("{}: no package present", one_line(alternative)));
+                continue;
+            };
+            for candidate in candidates {
+                let provider = &self.packages[candidate.package];
+                let why = candidate_problem(
+                    atom,
+                    candidate,
+                    provider,
+                    parent_arch,
+                    self.native,
+                    ready(candidate.package),
+                )?;
+                details.push(format!(
+                    "{}: {} ({why})",
+                    one_line(alternative),
+                    provider.label()
+                ));
+            }
+        }
+        details.dedup();
+        Some(DependencyIssue {
+            package: self.packages[parent].label(),
+            field: group.field,
+            relation: one_line(group.relation),
+            details,
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Report {
+    package_states: Vec<String>,
+    dependencies: Vec<DependencyIssue>,
+    configuration_blockers: Vec<String>,
+}
+
+impl Report {
+    fn read(data: &str, native: &str) -> Result<Self> {
+        let database = Database::read(data, native)?;
+        Ok(Self::project(&database, |_| false))
+    }
+
+    pub fn project(database: &Database<'_>, configured_by_plan: impl Fn(usize) -> bool) -> Self {
+        let mut report = Self::default();
+        for (id, package) in database.packages.iter().enumerate() {
+            if !configured_by_plan(id)
+                && let Some(issue) = package.state_issue()
+            {
+                report.package_states.push(issue);
+            }
+            for group in &database.requirements[id] {
+                if let Some(issue) = database.unmet(id, group, |id| {
+                    configured_by_plan(id) || database.packages[id].configured()
+                }) {
+                    report.dependencies.push(issue);
+                }
+            }
+        }
+        report
+    }
+
+    pub fn healthy(&self) -> bool {
+        self.package_states.is_empty()
+            && self.dependencies.is_empty()
+            && self.configuration_blockers.is_empty()
+    }
+
+    pub fn with_configuration_blockers(mut self, blockers: impl Iterator<Item = String>) -> Self {
+        self.configuration_blockers = blockers.collect();
+        self
+    }
+
+    pub fn write(&self, output: &mut impl Write) -> Result<()> {
+        if self.healthy() {
             writeln!(
                 output,
                 "No unfinished packages or unmet dependencies found."
@@ -192,52 +374,43 @@ impl Report {
         if !self.dependencies.is_empty() {
             writeln!(output, "Unmet dependencies:")?;
             for issue in &self.dependencies {
-                writeln!(
-                    output,
-                    "  {} {}: {}",
-                    issue.package, issue.field, issue.relation
-                )?;
-                for detail in &issue.details {
-                    writeln!(output, "    {detail}")?;
-                }
+                issue.write(output)?;
+            }
+        }
+        if !self.configuration_blockers.is_empty() {
+            writeln!(output, "Configuration blockers:")?;
+            for issue in &self.configuration_blockers {
+                writeln!(output, "  {issue}")?;
             }
         }
         Ok(())
     }
 }
 
-fn unmet(
-    relation: &str,
+impl DependencyIssue {
+    fn write(&self, output: &mut impl Write) -> Result<()> {
+        writeln!(
+            output,
+            "  {} {}: {}",
+            self.package, self.field, self.relation
+        )?;
+        for detail in &self.details {
+            writeln!(output, "    {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+fn accepts_architecture(
+    atom: &Atom<'_>,
+    provider: &Package<'_>,
     parent_arch: &str,
     native: &str,
-    packages: &[Package<'_>],
-    providers: &HashMap<&str, Vec<Provider<'_>>>,
-) -> Result<Option<Vec<String>>> {
-    let mut details = Vec::new();
-    for alternative in relation.split('|') {
-        let atom = Atom::parse(alternative)?;
-        let Some(candidates) = providers.get(atom.name) else {
-            details.push(format!("{}: no package present", one_line(alternative)));
-            continue;
-        };
-        for candidate in candidates {
-            let provider = &packages[candidate.package];
-            let why = if let Some(reason) =
-                candidate_problem(&atom, candidate, provider, parent_arch, native)
-            {
-                reason
-            } else {
-                return Ok(None);
-            };
-            details.push(format!(
-                "{}: {} ({why})",
-                one_line(alternative),
-                provider.label()
-            ));
-        }
-    }
-    details.dedup();
-    Ok(Some(details))
+) -> bool {
+    let multi = provider.record.get("Multi-Arch").copied().unwrap_or("no");
+    provider
+        .arch
+        .is_some_and(|arch| atom.accepts_architecture(native, parent_arch, arch, multi))
 }
 
 fn candidate_problem(
@@ -246,11 +419,10 @@ fn candidate_problem(
     provider: &Package<'_>,
     parent_arch: &str,
     native: &str,
+    ready: bool,
 ) -> Option<String> {
     let multi = provider.record.get("Multi-Arch").copied().unwrap_or("no");
-    if let Some(arch) = provider.arch
-        && !atom.accepts_architecture(native, parent_arch, arch, multi)
-    {
+    if provider.arch.is_some() && !accepts_architecture(atom, provider, parent_arch, native) {
         return Some(format!(
             "incompatible architecture or Multi-Arch setting ({multi})"
         ));
@@ -268,7 +440,7 @@ fn candidate_problem(
         return Some(format!("{offered}, requires {op} {version}"));
     }
 
-    if provider.configured() {
+    if ready {
         return None;
     }
     let issues = provider.issues();
@@ -283,7 +455,7 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn read(root: &Path) -> Result<Report> {
+pub fn read_status(root: &Path) -> Result<(String, String)> {
     let native = capture(dpkg(root).arg("--print-architecture"))?;
     let native = native.trim();
     if !architecture(native) {
@@ -296,13 +468,18 @@ fn read(root: &Path) -> Result<Report> {
     }
     // dpkg-query reads the effective state, including pending dpkg journal updates.
     let data = capture(query.args(["--no-pager", "--status"]))?;
-    Report::read(&data, native)
+    Ok((data, native.to_owned()))
+}
+
+pub fn read(root: &Path) -> Result<Report> {
+    let (data, native) = read_status(root)?;
+    Report::read(&data, &native)
 }
 
 pub fn run(root: &Path) -> Result<()> {
     let report = read(root)?;
     report.write(&mut io::stdout().lock())?;
-    if report.package_states.is_empty() && report.dependencies.is_empty() {
+    if report.healthy() {
         Ok(())
     } else {
         Err(format!(
