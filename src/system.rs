@@ -1,0 +1,723 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use crate::control::{Atom, field, records, split_package};
+use crate::marks::Marks;
+use crate::{Result, capture, command};
+
+struct Package<'a> {
+    name: &'a str,
+    arch: &'a str,
+    version: &'a str,
+    multi: &'a str,
+    protected: bool,
+    held: bool,
+}
+
+impl Package<'_> {
+    fn key(&self) -> String {
+        format!("{}:{}", self.name, self.arch)
+    }
+
+    fn removable(&self, keep: &HashSet<&str>) -> bool {
+        !self.protected && !self.held && !kept(self, keep)
+    }
+}
+
+struct Group<'a> {
+    parent: usize,
+    field: &'static str,
+    relation: &'a str,
+    providers: BTreeSet<usize>,
+}
+
+impl Group<'_> {
+    fn required(&self) -> bool {
+        matches!(self.field, "Depends" | "Pre-Depends")
+    }
+}
+
+struct Graph<'a> {
+    packages: Vec<Package<'a>>,
+    groups: Vec<Group<'a>>,
+    outgoing: Vec<Vec<usize>>,
+    reverse: Vec<Vec<usize>>,
+}
+
+impl<'a> Graph<'a> {
+    fn read(data: &'a str, native: &str) -> Result<Self> {
+        let installed: Vec<_> = records(data)
+            .filter(|record| {
+                record
+                    .get("Status")
+                    .is_some_and(|status| status.split_whitespace().nth(2) == Some("installed"))
+            })
+            .collect();
+        let mut packages = Vec::with_capacity(installed.len());
+        let mut provides: HashMap<&str, Vec<(usize, Option<&str>)>> = HashMap::new();
+        for record in &installed {
+            let name = field(record, "Package")?;
+            let version = field(record, "Version")?;
+            let id = packages.len();
+            packages.push(Package {
+                name,
+                arch: field(record, "Architecture")?,
+                version,
+                multi: record.get("Multi-Arch").copied().unwrap_or("no"),
+                protected: record.get("Essential") == Some(&"yes")
+                    || record.get("Protected") == Some(&"yes")
+                    || record.get("Priority") == Some(&"required"),
+                held: field(record, "Status")?.starts_with("hold "),
+            });
+            provides.entry(name).or_default().push((id, Some(version)));
+            if let Some(relation) = record.get("Provides") {
+                for item in relation.split(',') {
+                    let atom = Atom::parse(item)?;
+                    provides
+                        .entry(atom.name)
+                        .or_default()
+                        .push((id, atom.version.map(|(_, version)| version)));
+                }
+            }
+        }
+        let mut graph = Self {
+            outgoing: vec![Vec::new(); packages.len()],
+            reverse: vec![Vec::new(); packages.len()],
+            packages,
+            groups: Vec::new(),
+        };
+        for (parent, record) in installed.iter().enumerate() {
+            for field in ["Pre-Depends", "Depends", "Recommends", "Suggests"] {
+                let Some(relations) = record.get(field) else {
+                    continue;
+                };
+                for relation in relations.split(',').map(str::trim) {
+                    let mut providers = BTreeSet::new();
+                    for alternative in relation.split('|') {
+                        let atom = Atom::parse(alternative)?;
+                        for &(id, version) in provides.get(atom.name).into_iter().flatten() {
+                            let dependent = &graph.packages[parent];
+                            let provider = &graph.packages[id];
+                            let parent_arch = if dependent.arch == "all" {
+                                native
+                            } else {
+                                dependent.arch
+                            };
+                            let provider_arch = if provider.arch == "all" {
+                                native
+                            } else {
+                                provider.arch
+                            };
+                            let compatible = match atom.qualifier {
+                                Some("any") => provider.multi == "allowed",
+                                Some("native") => provider_arch == native,
+                                Some(arch) => provider_arch == arch,
+                                None => provider.multi == "foreign" || provider_arch == parent_arch,
+                            };
+                            if compatible && atom.accepts(version) {
+                                providers.insert(id);
+                            }
+                        }
+                    }
+                    let id = graph.groups.len();
+                    graph.outgoing[parent].push(id);
+                    for &provider in &providers {
+                        graph.reverse[provider].push(id);
+                    }
+                    graph.groups.push(Group {
+                        parent,
+                        field,
+                        relation,
+                        providers,
+                    });
+                }
+            }
+        }
+        Ok(graph)
+    }
+
+    fn find(&self, text: &str) -> Result<usize> {
+        let (name, arch) = split_package(text)?;
+        let mut matches = self.packages.iter().enumerate().filter(|(_, package)| {
+            package.name == name && arch.is_none_or(|arch| package.arch == arch)
+        });
+        let (id, _) = matches
+            .next()
+            .ok_or_else(|| format!("{text} is not installed"))?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "{text} is installed for multiple architectures; specify name:arch"
+            )
+            .into());
+        }
+        Ok(id)
+    }
+
+    fn explain(&self, id: usize) {
+        let mut rows = BTreeSet::new();
+        for &index in &self.reverse[id] {
+            let group = &self.groups[index];
+            if group.parent == id {
+                continue;
+            }
+            let dependent = self.packages[group.parent].key();
+            let alternatives: Vec<_> = group
+                .providers
+                .iter()
+                .copied()
+                .filter(|provider| *provider != id)
+                .map(|provider| self.packages[provider].key())
+                .collect();
+            let detail = if alternatives.is_empty() {
+                "only matching installed provider".to_owned()
+            } else {
+                format!("other installed providers: {}", alternatives.join(", "))
+            };
+            rows.insert(format!(
+                "  {dependent} {} {} ({detail})",
+                group.field, group.relation
+            ));
+        }
+        for row in rows {
+            println!("{row}");
+        }
+    }
+
+    fn reachable(
+        &self,
+        automatic: &HashSet<&str>,
+        keep: &HashSet<&str>,
+        native: &str,
+        excluded: &[bool],
+        previously_reached: Option<&[bool]>,
+    ) -> Vec<bool> {
+        let mut reached = vec![false; self.packages.len()];
+        let mut queue = VecDeque::new();
+        for (id, package) in self.packages.iter().enumerate() {
+            if !excluded[id]
+                && (!is_auto(package, automatic, native)
+                    || !package.removable(keep)
+                    || previously_reached.is_some_and(|before| !before[id]))
+            {
+                reached[id] = true;
+                queue.push_back(id);
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            for &group in &self.outgoing[id] {
+                for &provider in &self.groups[group].providers {
+                    if !excluded[provider] && !reached[provider] {
+                        reached[provider] = true;
+                        queue.push_back(provider);
+                    }
+                }
+            }
+        }
+        reached
+    }
+
+    fn labels(&self, selected: impl Iterator<Item = usize>) -> Vec<InstalledPackage> {
+        let mut packages: Vec<_> = selected
+            .map(|id| InstalledPackage::from(&self.packages[id]))
+            .collect();
+        packages.sort_by(|left, right| (&left.name, &left.arch).cmp(&(&right.name, &right.arch)));
+        packages
+    }
+
+    fn unreachable(
+        &self,
+        automatic: &HashSet<&str>,
+        keep: &HashSet<&str>,
+        native: &str,
+    ) -> Vec<String> {
+        let reached = self.reachable(
+            automatic,
+            keep,
+            native,
+            &vec![false; self.packages.len()],
+            None,
+        );
+        self.labels(
+            reached
+                .into_iter()
+                .enumerate()
+                .filter_map(|(id, reached)| (!reached).then_some(id)),
+        )
+        .into_iter()
+        .map(|package| package.key())
+        .collect()
+    }
+
+    fn removal_impacts(&self, removed: &[bool]) -> Result<Vec<String>> {
+        let mut effects = BTreeSet::new();
+        for group in &self.groups {
+            if removed[group.parent] || !group.providers.iter().any(|&id| removed[id]) {
+                continue;
+            }
+            let parent = self.packages[group.parent].key();
+            let relation = group
+                .relation
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut remaining: Vec<_> = group
+                .providers
+                .iter()
+                .copied()
+                .filter(|&id| !removed[id])
+                .map(|id| self.packages[id].key())
+                .collect();
+            remaining.sort();
+            if remaining.is_empty() && group.required() {
+                let mut lost: Vec<_> = group
+                    .providers
+                    .iter()
+                    .map(|&id| self.packages[id].key())
+                    .collect();
+                lost.sort();
+                return Err(format!(
+                    "cannot remove {}: {parent} {} {relation} would have no installed provider",
+                    lost.join(", "),
+                    group.field
+                )
+                .into());
+            }
+            let provider = if remaining.is_empty() {
+                "no remaining optional provider".to_owned()
+            } else {
+                format!("remaining installed providers: {}", remaining.join(", "))
+            };
+            effects.insert(format!("{parent} {} {relation} ({provider})", group.field));
+        }
+        Ok(effects.into_iter().collect())
+    }
+
+    fn removal_batch(&self, target: usize, removed: &[bool]) -> Vec<InstalledPackage> {
+        let mut ids: Vec<_> = removed
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &remove)| remove.then_some(id))
+            .collect();
+        ids.sort_by_key(|&id| (id != target, self.packages[id].name, self.packages[id].arch));
+        let mut edges = vec![Vec::new(); self.packages.len()];
+        let mut incoming = vec![0; self.packages.len()];
+        for group in &self.groups {
+            if !group.required()
+                || !removed[group.parent]
+                || group.providers.iter().any(|&id| !removed[id])
+            {
+                continue;
+            }
+            for &provider in &group.providers {
+                if provider != group.parent {
+                    edges[group.parent].push(provider);
+                    incoming[provider] += 1;
+                }
+            }
+        }
+        let mut ready: VecDeque<_> = ids
+            .iter()
+            .copied()
+            .filter(|&id| incoming[id] == 0)
+            .collect();
+        let mut batch = Vec::new();
+        while let Some(id) = ready.pop_front() {
+            batch.push(InstalledPackage::from(&self.packages[id]));
+            for &provider in &edges[id] {
+                incoming[provider] -= 1;
+                if incoming[provider] == 0 {
+                    ready.push_back(provider);
+                }
+            }
+        }
+        // Cycles are passed to dpkg as part of the same explicit removal batch.
+        batch.extend(
+            ids.into_iter()
+                .filter(|&id| incoming[id] != 0)
+                .map(|id| InstalledPackage::from(&self.packages[id])),
+        );
+        batch
+    }
+
+    fn removal(
+        &self,
+        target: &str,
+        automatic: &HashSet<&str>,
+        keep: &HashSet<&str>,
+        native: &str,
+        cleanup: bool,
+    ) -> Result<RemovalPlan> {
+        let id = self.find(target)?;
+        let package = &self.packages[id];
+        if !package.removable(keep) {
+            return Err(format!(
+                "{} is protected, held, or listed in the keep policy",
+                package.key()
+            )
+            .into());
+        }
+        let mut removed = vec![false; self.packages.len()];
+        let before = self.reachable(automatic, keep, native, &removed, None);
+        removed[id] = true;
+        self.removal_impacts(&removed)?;
+        // Keep pre-existing orphans and their providers when walking the post-removal graph.
+        let after = self.reachable(automatic, keep, native, &removed, Some(&before));
+        let newly_unreachable: Vec<_> = self
+            .packages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, _)| (before[i] && !after[i] && !removed[i]).then_some(i))
+            .collect();
+        let candidates = self.labels(newly_unreachable.iter().copied());
+        if cleanup {
+            for candidate in newly_unreachable {
+                removed[candidate] = true;
+            }
+        }
+        let impacts = self.removal_impacts(&removed)?;
+        let target = InstalledPackage::from(package);
+        let batch = self.removal_batch(id, &removed);
+        Ok(RemovalPlan {
+            target,
+            batch,
+            candidates,
+            impacts,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct InstalledPackage {
+    pub name: String,
+    pub arch: String,
+    pub version: String,
+}
+
+impl From<&Package<'_>> for InstalledPackage {
+    fn from(package: &Package<'_>) -> Self {
+        Self {
+            name: package.name.to_owned(),
+            arch: package.arch.to_owned(),
+            version: package.version.to_owned(),
+        }
+    }
+}
+
+impl InstalledPackage {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.name, self.arch)
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}={}", self.key(), self.version)
+    }
+}
+
+pub struct RemovalPlan {
+    pub target: InstalledPackage,
+    pub batch: Vec<InstalledPackage>,
+    pub candidates: Vec<InstalledPackage>,
+    pub impacts: Vec<String>,
+}
+
+fn is_auto(package: &Package<'_>, automatic: &HashSet<&str>, native: &str) -> bool {
+    is_automatic(package.name, package.arch, automatic, native)
+}
+
+pub fn is_automatic(name: &str, arch: &str, automatic: &HashSet<&str>, native: &str) -> bool {
+    ((arch == native || arch == "all") && automatic.contains(name))
+        || automatic.contains(format!("{name}:{arch}").as_str())
+}
+
+fn kept(package: &Package<'_>, keep: &HashSet<&str>) -> bool {
+    keep.contains(package.name) || keep.contains(package.key().as_str())
+}
+
+pub fn keep_policy(root: &Path) -> Result<String> {
+    let mut policy = String::new();
+    for path in ["etc/fuc/keep", "etc/debgraph/keep"] {
+        match fs::read_to_string(root.join(path)) {
+            Ok(text) => {
+                policy.push_str(&text);
+                policy.push('\n');
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(policy)
+}
+
+pub fn dpkg(root: &Path) -> std::process::Command {
+    let mut dpkg = command("dpkg");
+    if root != Path::new("/") {
+        dpkg.arg("--root").arg(root);
+    }
+    dpkg
+}
+
+pub const STATUS_PATH: &str = "var/lib/dpkg/status";
+
+pub fn automatic_marks(root: &Path) -> Result<String> {
+    let status = fs::read_to_string(root.join(STATUS_PATH))?;
+    let native = capture(dpkg(root).arg("--print-architecture"))?;
+    Ok(Marks::read(root, native.trim(), &status)?.canonical(native.trim()))
+}
+
+pub struct Snapshot {
+    pub status: String,
+    pub native: String,
+    pub policy: String,
+    pub automatic: String,
+}
+
+impl Snapshot {
+    pub fn read(root: &Path) -> Result<Self> {
+        let status = fs::read_to_string(root.join(STATUS_PATH))?;
+        let native = capture(dpkg(root).arg("--print-architecture"))?
+            .trim()
+            .to_owned();
+        let policy = keep_policy(root)?;
+        let automatic = Marks::read(root, &native, &status)?.canonical(&native);
+        Ok(Self {
+            status,
+            native,
+            policy,
+            automatic,
+        })
+    }
+
+    fn keeps(&self) -> Result<HashSet<&str>> {
+        keep_entries(&self.policy)
+    }
+
+    pub fn removal(&self, target: &str, cleanup: bool) -> Result<RemovalPlan> {
+        let graph = Graph::read(&self.status, &self.native)?;
+        graph.removal(
+            target,
+            &self.automatic.split_whitespace().collect(),
+            &self.keeps()?,
+            &self.native,
+            cleanup,
+        )
+    }
+}
+
+pub fn keep_entries(policy: &str) -> Result<HashSet<&str>> {
+    let keep: HashSet<_> = policy
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    for package in &keep {
+        split_package(package)?;
+    }
+    Ok(keep)
+}
+
+pub fn query(target: Option<&str>, root: &Path) -> Result<()> {
+    let snapshot = Snapshot::read(root)?;
+    let graph = Graph::read(&snapshot.status, &snapshot.native)?;
+    let keep = snapshot.keeps()?;
+    let automatic = snapshot.automatic.split_whitespace().collect();
+    let Some(target) = target else {
+        for package in graph.unreachable(&automatic, &keep, &snapshot.native) {
+            println!("{package}");
+        }
+        return Ok(());
+    };
+    let id = graph.find(target)?;
+    let package = &graph.packages[id];
+    println!(
+        "{} {} ({})",
+        package.key(),
+        package.version,
+        if is_auto(package, &automatic, &snapshot.native) {
+            "automatic"
+        } else {
+            "manual"
+        }
+    );
+    if kept(package, &keep) {
+        println!("  Kept by system package policy");
+    }
+    if package.protected || package.held {
+        println!("  Debian system protection or hold");
+    }
+    graph.explain(id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{plan_file::Action, remove::remove, run};
+
+    fn record(name: &str, other: &str) -> String {
+        format!(
+            "Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2\n{other}\n\n"
+        )
+    }
+
+    #[test]
+    fn installed_alternative_can_replace_a_versioned_virtual_provider() -> Result<()> {
+        let text = record("viewer", "Depends: virtual-api (>= 2) |\n helper")
+            + &record("lib-older", "Provides: virtual-api (= 1)")
+            + &record("lib-provider", "Provides: virtual-api (= 2)")
+            + &record("helper", "Description: sample");
+        let graph = Graph::read(&text, "amd64")?;
+        assert_eq!(graph.groups[0].providers, BTreeSet::from([2, 3]));
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_dependency_cycle_is_collectable() -> Result<()> {
+        let text = record("desktop", "Depends: toolkit")
+            + &record("toolkit", "Description: sample")
+            + &record("lib-foo", "Depends: lib-bar")
+            + &record("lib-bar", "Depends: lib-foo");
+        let graph = Graph::read(&text, "amd64")?;
+        let automatic = HashSet::from(["toolkit", "lib-foo", "lib-bar"]);
+        assert_eq!(
+            graph.unreachable(&automatic, &HashSet::new(), "amd64"),
+            ["lib-bar:amd64", "lib-foo:amd64"]
+        );
+        assert!(
+            graph
+                .unreachable(&automatic, &HashSet::from(["lib-foo"]), "amd64")
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_only_selects_new_orphans_and_keeps_old_orphan_dependencies() -> Result<()> {
+        let text = record(
+            "desktop",
+            "Depends: lib-leaf, lib-shared, lib-keep, lib-manual",
+        ) + &record("lib-leaf", "Depends: aa-deep")
+            + &record("aa-deep", "Description: deep")
+            + &record("lib-shared", "Description: shared")
+            + &record("lib-old", "Depends: lib-shared")
+            + &record("lib-keep", "Description: kept")
+            + &record("lib-manual", "Description: explicit");
+        let graph = Graph::read(&text, "amd64")?;
+        let automatic = HashSet::from(["lib-leaf", "aa-deep", "lib-shared", "lib-old", "lib-keep"]);
+        let keep = HashSet::from(["lib-keep"]);
+        let preview = graph.removal("desktop", &automatic, &keep, "amd64", false)?;
+        assert_eq!(
+            preview
+                .batch
+                .iter()
+                .map(InstalledPackage::key)
+                .collect::<Vec<_>>(),
+            ["desktop:amd64"]
+        );
+        assert_eq!(
+            preview
+                .candidates
+                .iter()
+                .map(InstalledPackage::key)
+                .collect::<Vec<_>>(),
+            ["aa-deep:amd64", "lib-leaf:amd64"]
+        );
+        let cleanup = graph.removal("desktop", &automatic, &keep, "amd64", true)?;
+        assert_eq!(
+            cleanup
+                .batch
+                .iter()
+                .map(InstalledPackage::key)
+                .collect::<Vec<_>>(),
+            ["desktop:amd64", "lib-leaf:amd64", "aa-deep:amd64"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removal_reports_the_surviving_alternative() -> Result<()> {
+        let text = record("viewer", "Depends: lib-first | lib-second (>= 2)")
+            + &record("lib-first", "Description: first")
+            + &record("lib-second", "Description: second");
+        let graph = Graph::read(&text, "amd64")?;
+        let plan = graph.removal("lib-first", &HashSet::new(), &HashSet::new(), "amd64", true)?;
+        assert_eq!(plan.batch.len(), 1);
+        assert!(plan.impacts[0].contains("remaining installed providers: lib-second:amd64"));
+        let older = text.replace(
+            "Package: lib-second\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2",
+            "Package: lib-second\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1",
+        );
+        let graph = Graph::read(&older, "amd64")?;
+        let error = graph
+            .removal(
+                "lib-first",
+                &HashSet::new(),
+                &HashSet::new(),
+                "amd64",
+                false,
+            )
+            .err()
+            .expect("versioned alternative is too old");
+        assert!(error.to_string().contains("viewer:amd64 Depends"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root to exercise dpkg against an isolated temporary root"]
+    fn dpkg_transaction_keeps_the_dependent_package() -> Result<()> {
+        crate::root_required()?;
+        let work = crate::Scratch::new(&std::env::temp_dir())?;
+        let root = work.path.join("root");
+        let database = root.join("var/lib/dpkg");
+        fs::create_dir_all(database.join("updates"))?;
+        fs::write(database.join("status"), "")?;
+
+        let build = |name: &str, extra: &str| -> Result<_> {
+            let input = work.path.join(name);
+            fs::create_dir_all(input.join("DEBIAN"))?;
+            fs::write(
+                input.join("DEBIAN/control"),
+                format!(
+                    "Package: {name}\nVersion: 1\nArchitecture: all\nMaintainer: Test <test@example.invalid>\nDescription: Transaction fixture\n{extra}"
+                ),
+            )?;
+            let archive = work.path.join(format!("{name}.deb"));
+            run(command("dpkg-deb").arg("--build").arg(input).arg(&archive))?;
+            Ok(archive)
+        };
+        let first = build("fuc-fixture-first", "")?;
+        let second = build("fuc-fixture-second", "")?;
+        let viewer = build(
+            "fuc-fixture-viewer",
+            "Depends: fuc-fixture-first | fuc-fixture-second\n",
+        )?;
+        run(dpkg(&root).arg("--install").arg(first).arg(viewer))?;
+        assert!(remove("fuc-fixture-first", false, Action::Preview, &root).is_err());
+
+        run(dpkg(&root).arg("--install").arg(second))?;
+        for path in ["etc/fuc", "etc/debgraph"] {
+            fs::create_dir_all(root.join(path))?;
+            let keep = root.join(path).join("keep");
+            fs::write(&keep, "fuc-fixture-first # protection survives the rename")?;
+            let error = remove("fuc-fixture-first", false, Action::Preview, &root)
+                .expect_err("protected package cannot be removed");
+            assert!(error.to_string().contains("listed in the keep policy"));
+            fs::remove_file(keep)?;
+        }
+        remove("fuc-fixture-first", false, Action::Preview, &root)?;
+        assert!(
+            Graph::read(&fs::read_to_string(database.join("status"))?, "amd64")?
+                .find("fuc-fixture-first")
+                .is_ok()
+        );
+
+        remove("fuc-fixture-first", false, Action::Apply, &root)?;
+        let status = fs::read_to_string(database.join("status"))?;
+        let graph = Graph::read(&status, "amd64")?;
+        assert!(graph.find("fuc-fixture-first").is_err());
+        assert!(graph.find("fuc-fixture-viewer").is_ok());
+        assert!(graph.find("fuc-fixture-second").is_ok());
+        Ok(())
+    }
+}

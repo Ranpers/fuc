@@ -1,0 +1,1509 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::Result;
+use crate::control::{Atom, Record, field, package_records, records, split_package, version_cmp};
+use crate::policy::{Policy, compare};
+use crate::repo::{Archive, IndexSource};
+
+type PackageId = usize;
+const MAX_DECISIONS: usize = 256;
+const MAX_ATTEMPTS: usize = 25_000;
+const REMOVAL_BATCH: PackageId = PackageId::MAX;
+
+pub struct Package {
+    pub name: String,
+    pub arch: String,
+    pub version: String,
+    pub archive: Option<Archive>,
+    pub priority: i32,
+    protected: bool,
+    multi_arch: String,
+    depends: String,
+    pre_depends: String,
+    conflicts: String,
+    breaks: String,
+    provides: String,
+    held: bool,
+    slot: usize,
+}
+
+impl Package {
+    fn read(record: &Record<'_>, archive: Option<Archive>, priority: i32) -> Result<Self> {
+        let value = |key| record.get(key).copied().unwrap_or_default().to_owned();
+        Ok(Self {
+            name: field(record, "Package")?.to_owned(),
+            arch: field(record, "Architecture")?.to_owned(),
+            version: field(record, "Version")?.to_owned(),
+            multi_arch: value("Multi-Arch"),
+            depends: value("Depends"),
+            pre_depends: value("Pre-Depends"),
+            conflicts: value("Conflicts"),
+            breaks: value("Breaks"),
+            provides: value("Provides"),
+            held: record
+                .get("Status")
+                .is_some_and(|status| status.starts_with("hold ")),
+            archive,
+            priority,
+            protected: record.get("Essential") == Some(&"yes")
+                || record.get("Protected") == Some(&"yes")
+                || record
+                    .get("Priority")
+                    .is_some_and(|priority| matches!(*priority, "required" | "important")),
+            slot: 0,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}:{}={}", self.name, self.arch, self.version)
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    installed: Option<PackageId>,
+    versions: Vec<PackageId>,
+}
+
+struct Provider {
+    id: PackageId,
+    version: Option<String>,
+}
+
+struct Dependency {
+    expression: String,
+    pre: bool,
+    providers: Vec<PackageId>,
+}
+
+struct Rules {
+    requires: Vec<Dependency>,
+    excludes: HashSet<PackageId>,
+}
+
+pub struct Plan {
+    pub targets: Vec<PackageId>,
+    pub stages: Vec<Vec<PackageId>>,
+    pub reasons: HashMap<PackageId, String>,
+    pub attempts: usize,
+    pub removals: Vec<PackageId>,
+    pub remove_after: usize,
+    pub kept_back: Vec<PackageId>,
+}
+
+pub struct Solver {
+    native: String,
+    slots: Vec<Slot>,
+    slot_ids: HashMap<(String, String), usize>,
+    pub packages: Vec<Package>,
+    providers: HashMap<String, Vec<Provider>>,
+    rules: HashMap<PackageId, Rules>,
+    allowed: Vec<bool>,
+    attempts: usize,
+    system_keep: Option<HashSet<String>>,
+}
+
+#[derive(Clone)]
+struct Selection {
+    selected: Vec<Option<PackageId>>,
+    reasons: Vec<Option<String>>,
+    active: Vec<usize>,
+    removed: Vec<PackageId>,
+}
+
+impl Selection {
+    fn new(slots: &[Slot]) -> Self {
+        let selected: Vec<_> = slots.iter().map(|slot| slot.installed).collect();
+        let active = selected
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, id)| id.is_some().then_some(slot))
+            .collect();
+        Self {
+            selected,
+            reasons: vec![None; slots.len()],
+            active,
+            removed: Vec::new(),
+        }
+    }
+
+    fn choose(&mut self, slot: usize, id: PackageId, reason: &str) -> Option<PackageId> {
+        let previous = self.selected[slot].replace(id);
+        if previous.is_none() {
+            self.active.push(slot);
+        }
+        self.reasons[slot] = Some(reason.to_owned());
+        previous
+    }
+
+    fn undo(&mut self, slot: usize, previous: Option<PackageId>) {
+        if previous.is_none() {
+            debug_assert_eq!(self.active.last(), Some(&slot));
+            self.active.pop();
+        }
+        self.selected[slot] = previous;
+        self.reasons[slot] = None;
+    }
+
+    fn remove(&mut self, slot: usize, id: PackageId) {
+        self.selected[slot] = None;
+        self.reasons[slot] = Some("system upgrade removal".to_owned());
+        self.removed.push(id);
+    }
+
+    fn restore(&mut self, slot: usize, id: PackageId) {
+        self.removed.pop();
+        self.reasons[slot] = None;
+        self.selected[slot] = Some(id);
+    }
+}
+
+struct Issue {
+    reason: String,
+    choices: Vec<PackageId>,
+    held: BTreeSet<PackageId>,
+    removals: Vec<PackageId>,
+}
+
+struct UpgradeTarget {
+    slot: usize,
+    versions: Vec<PackageId>,
+}
+
+enum Outcome {
+    Planned(Schedule),
+    Blocked(String),
+    Limited(String),
+}
+
+#[derive(Default)]
+struct Schedule {
+    stages: Vec<Vec<PackageId>>,
+    remove_after: usize,
+}
+
+impl Solver {
+    #[cfg(test)]
+    pub fn new(native: &str, status: &str) -> Result<Self> {
+        Self::with_policy(native, status, &Policy::default())
+    }
+
+    pub fn with_policy(native: &str, status: &str, policy: &Policy) -> Result<Self> {
+        policy.prepare(status, None)?;
+        let mut solver = Self {
+            native: native.to_owned(),
+            slots: Vec::new(),
+            slot_ids: HashMap::new(),
+            packages: Vec::new(),
+            providers: HashMap::new(),
+            rules: HashMap::new(),
+            allowed: Vec::new(),
+            attempts: 0,
+            system_keep: None,
+        };
+        for record in records(status) {
+            let state: Vec<_> = field(&record, "Status")?.split_whitespace().collect();
+            match state.as_slice() {
+                [_, "ok", "installed"] => solver.add(Package::read(
+                    &record,
+                    None,
+                    policy.priority(&record, None, native)?,
+                )?)?,
+                [_, "ok", "not-installed" | "config-files"] => {}
+                _ => {
+                    return Err(format!(
+                        "dpkg has unfinished work for {}; resolve it before installing",
+                        field(&record, "Package")?
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(solver)
+    }
+
+    fn effective_arch<'a>(&'a self, arch: &'a str) -> &'a str {
+        if arch == "all" { &self.native } else { arch }
+    }
+
+    fn add(&mut self, mut package: Package) -> Result<()> {
+        let slot_key = (
+            package.name.clone(),
+            self.effective_arch(&package.arch).to_owned(),
+        );
+        let slot_id = *self.slot_ids.entry(slot_key).or_insert_with(|| {
+            self.slots.push(Slot::default());
+            self.slots.len() - 1
+        });
+        package.slot = slot_id;
+        let slot = &mut self.slots[slot_id];
+        let id = self.packages.len();
+        if package.archive.is_none() {
+            if slot.installed.replace(id).is_some() {
+                return Err(
+                    format!("multiple installed versions occupy {}", package.label()).into(),
+                );
+            }
+        } else if !package.archive.as_ref().is_some_and(Archive::is_local)
+            && slot.versions.iter().any(|&other| {
+                let other = &self.packages[other];
+                other.archive.is_some()
+                    && other.arch == package.arch
+                    && other.version == package.version
+                    && other.priority == package.priority
+            })
+        {
+            return Ok(());
+        }
+        self.providers
+            .entry(package.name.clone())
+            .or_default()
+            .push(Provider {
+                id,
+                version: Some(package.version.clone()),
+            });
+        for value in package
+            .provides
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let provided = Atom::parse(value)?;
+            let version = match provided.version {
+                None => None,
+                Some(("=", version)) => Some(version.to_owned()),
+                Some(_) => return Err(format!("invalid versioned Provides: {value}").into()),
+            };
+            self.providers
+                .entry(provided.name.to_owned())
+                .or_default()
+                .push(Provider { id, version });
+        }
+        slot.versions.push(id);
+        self.packages.push(package);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn add_index(
+        &mut self,
+        text: &str,
+        suite: &'static str,
+        mirror: &'static str,
+    ) -> Result<()> {
+        for record in records(text) {
+            if matches!(field(&record, "Architecture")?, "all")
+                || field(&record, "Architecture")? == self.native
+            {
+                self.add(Package::read(
+                    &record,
+                    Some(Archive::from_record(&record, suite.into(), mirror.into())?),
+                    500,
+                )?)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_catalog(
+        &mut self,
+        text: &str,
+        source: &IndexSource<'_>,
+        policy: &Policy,
+    ) -> Result<()> {
+        policy.prepare(text, Some(&source.origin))?;
+        for record in package_records(text) {
+            let arch = field(&record, "Architecture")?;
+            if arch == "all" || arch == self.native {
+                let priority = policy.priority(&record, Some(&source.origin), &self.native)?;
+                self.add(Package::read(
+                    &record,
+                    Some(Archive::from_record(
+                        &record,
+                        source.suite.clone(),
+                        source.mirror.clone(),
+                    )?),
+                    priority,
+                )?)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_local(&mut self, record: &Record<'_>, archive: Archive) -> Result<PackageId> {
+        let package = Package::read(record, Some(archive), 500)?;
+        split_package(&package.name)?;
+        if package.arch != self.native && package.arch != "all" {
+            return Err(format!("unsupported local archive architecture: {}", package.arch).into());
+        }
+        let id = self.packages.len();
+        self.add(package)?;
+        Ok(id)
+    }
+
+    fn prepare(&mut self) {
+        self.rules.clear();
+        let foreign: HashSet<_> = self
+            .packages
+            .iter()
+            .filter(|package| {
+                package.archive.is_none() && self.effective_arch(&package.arch) != self.native
+            })
+            .map(|package| package.name.as_str())
+            .collect();
+        self.allowed = self
+            .packages
+            .iter()
+            .map(|candidate| {
+                if candidate.archive.is_none() {
+                    return true;
+                }
+                if candidate.priority <= 0 || foreign.contains(candidate.name.as_str()) {
+                    return false;
+                }
+                self.slots[candidate.slot].installed.is_none_or(|id| {
+                    let installed = &self.packages[id];
+                    let compared = version_cmp(&candidate.version, &installed.version);
+                    !installed.held
+                        && (compared.is_gt()
+                            || (compared.is_lt() && candidate.priority >= 1000)
+                            || (compared.is_eq()
+                                && candidate.archive.as_ref().is_some_and(Archive::is_local)))
+                })
+            })
+            .collect();
+        for slot in &mut self.slots {
+            slot.versions.sort_by(|&left, &right| {
+                let left = &self.packages[left];
+                let right = &self.packages[right];
+                compare(right.priority, &right.version, left.priority, &left.version)
+            });
+        }
+    }
+
+    fn installed_priority(&self, slot: usize) -> i32 {
+        let Some(id) = self.slots[slot].installed else {
+            return 0;
+        };
+        let installed = &self.packages[id];
+        self.slots[slot]
+            .versions
+            .iter()
+            .map(|&id| &self.packages[id])
+            .filter(|candidate| version_cmp(&candidate.version, &installed.version).is_eq())
+            .map(|candidate| candidate.priority)
+            .max()
+            .unwrap_or(installed.priority)
+    }
+
+    fn matching(&self, atom: &Atom<'_>, parent_arch: &str, negative: bool) -> Vec<PackageId> {
+        let mut result: Vec<_> = self
+            .providers
+            .get(atom.name)
+            .into_iter()
+            .flatten()
+            .filter_map(|provider| {
+                let package = &self.packages[provider.id];
+                let arch = self.effective_arch(&package.arch);
+                let compatible = match atom.qualifier {
+                    Some("any") => negative || package.multi_arch == "allowed",
+                    Some("native") => arch == self.native,
+                    Some(architecture) => arch == architecture,
+                    None => negative || package.multi_arch == "foreign" || arch == parent_arch,
+                };
+                (compatible && atom.accepts(provider.version.as_deref())).then_some(provider.id)
+            })
+            .collect();
+        result.sort_by(|&left, &right| {
+            let a = &self.packages[left];
+            let b = &self.packages[right];
+            compare(b.priority, &b.version, a.priority, &a.version).then(left.cmp(&right))
+        });
+        result.dedup();
+        result
+    }
+
+    fn compile_rules(&self, id: PackageId) -> Result<Rules> {
+        let package = &self.packages[id];
+        let arch = self.effective_arch(&package.arch);
+        let mut requires = Vec::new();
+        for (field, pre) in [(&package.pre_depends, true), (&package.depends, false)] {
+            for group in field
+                .split(',')
+                .map(str::trim)
+                .filter(|group| !group.is_empty())
+            {
+                let mut providers = Vec::new();
+                for alternative in group.split('|') {
+                    providers.extend(self.matching(&Atom::parse(alternative)?, arch, false));
+                }
+                let mut seen = HashSet::new();
+                providers.retain(|id| seen.insert(*id));
+                requires.push(Dependency {
+                    expression: group.split_whitespace().collect::<Vec<_>>().join(" "),
+                    pre,
+                    providers,
+                });
+            }
+        }
+        let mut excludes = HashSet::new();
+        for expression in [&package.breaks, &package.conflicts]
+            .into_iter()
+            .flat_map(|field| field.split(','))
+            .map(str::trim)
+            .filter(|expression| !expression.is_empty())
+        {
+            for excluded in self.matching(&Atom::parse(expression)?, arch, true) {
+                if self.packages[excluded].name != package.name {
+                    excludes.insert(excluded);
+                }
+            }
+        }
+        Ok(Rules { requires, excludes })
+    }
+
+    fn ensure_rules(&mut self, id: PackageId) -> Result<()> {
+        if !self.rules.contains_key(&id) {
+            let rules = self.compile_rules(id)?;
+            self.rules.insert(id, rules);
+        }
+        Ok(())
+    }
+
+    fn picked(&self, selection: &Selection, id: PackageId) -> bool {
+        selection.selected[self.packages[id].slot] == Some(id)
+    }
+
+    fn selectable(&self, selection: &Selection, id: PackageId) -> bool {
+        let slot = self.packages[id].slot;
+        self.allowed[id]
+            && selection.selected[slot] != Some(id)
+            && selection.reasons[slot].is_none()
+            && (self.packages[id].archive.is_none()
+                || self.packages[id].priority >= self.installed_priority(slot))
+    }
+
+    fn removable(&self, selection: &Selection, id: PackageId) -> bool {
+        let Some(keep) = &self.system_keep else {
+            return false;
+        };
+        let package = &self.packages[id];
+        package.archive.is_none()
+            && !package.held
+            && !package.protected
+            && selection.reasons[package.slot].is_none()
+            && !keep.contains(&package.name)
+            && !keep.contains(&format!("{}:{}", package.name, package.arch))
+    }
+
+    fn validate(&mut self, selection: &Selection) -> Result<Option<Issue>> {
+        for &slot in &selection.active {
+            let Some(id) = selection.selected[slot] else {
+                continue;
+            };
+            self.ensure_rules(id)?;
+            let rules = &self.rules[&id];
+            if let Some(other) = rules
+                .excludes
+                .iter()
+                .copied()
+                .filter(|&other| self.picked(selection, other))
+                .min()
+            {
+                let other_slot = self.packages[other].slot;
+                let choices = self.slots[other_slot]
+                    .versions
+                    .iter()
+                    .chain(&self.slots[slot].versions)
+                    .copied()
+                    .filter(|&id| self.selectable(selection, id))
+                    .collect();
+                return Ok(Some(Issue {
+                    reason: format!(
+                        "{} conflicts with or breaks {}",
+                        self.packages[id].label(),
+                        self.packages[other].label()
+                    ),
+                    choices,
+                    held: [id, other]
+                        .into_iter()
+                        .filter(|&id| self.packages[id].held)
+                        .collect(),
+                    removals: [other, id]
+                        .into_iter()
+                        .filter(|&candidate| self.removable(selection, candidate))
+                        .collect(),
+                }));
+            }
+            for group in &rules.requires {
+                if group
+                    .providers
+                    .iter()
+                    .any(|&provider| self.picked(selection, provider))
+                {
+                    continue;
+                }
+                let mut seen = HashSet::new();
+                let choices = group
+                    .providers
+                    .iter()
+                    .chain(&self.slots[slot].versions)
+                    .copied()
+                    .filter(|&candidate| {
+                        self.selectable(selection, candidate) && seen.insert(candidate)
+                    })
+                    .collect();
+                return Ok(Some(Issue {
+                    reason: format!(
+                        "{} {} {}",
+                        self.packages[id].label(),
+                        if group.pre {
+                            "Pre-Depends:"
+                        } else {
+                            "Depends:"
+                        },
+                        group.expression
+                    ),
+                    choices,
+                    held: group
+                        .providers
+                        .iter()
+                        .filter_map(|&candidate| {
+                            let installed = self.slots[self.packages[candidate].slot].installed?;
+                            (self.packages[installed].held
+                                && version_cmp(
+                                    &self.packages[candidate].version,
+                                    &self.packages[installed].version,
+                                )
+                                .is_gt())
+                            .then_some(installed)
+                        })
+                        .collect(),
+                    removals: self
+                        .removable(selection, id)
+                        .then_some(id)
+                        .into_iter()
+                        .collect(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn satisfy(&mut self, selection: &mut Selection, depth: usize) -> Result<Outcome> {
+        let Some(issue) = self.validate(selection)? else {
+            return Ok(match self.schedule(selection) {
+                Ok(stages) => Outcome::Planned(stages),
+                Err(error) => Outcome::Blocked(error.to_string()),
+            });
+        };
+        if depth >= MAX_DECISIONS || self.attempts >= MAX_ATTEMPTS {
+            return Ok(Outcome::Limited(format!(
+                "dependency resolution exceeded the search limit while checking {}",
+                issue.reason
+            )));
+        }
+        let mut last = None;
+        for id in issue.choices {
+            self.attempts += 1;
+            if self.attempts > MAX_ATTEMPTS {
+                return Ok(Outcome::Limited(format!(
+                    "dependency resolution exceeded the search limit while checking {}",
+                    issue.reason
+                )));
+            }
+            let slot = self.packages[id].slot;
+            let previous = selection.choose(slot, id, &issue.reason);
+            match self.satisfy(selection, depth + 1)? {
+                planned @ Outcome::Planned(_) => return Ok(planned),
+                Outcome::Blocked(reason) => last = Some(reason),
+                limited @ Outcome::Limited(_) => return Ok(limited),
+            }
+            selection.undo(slot, previous);
+        }
+        for id in issue.removals {
+            if self.attempts >= MAX_ATTEMPTS {
+                return Ok(Outcome::Limited(format!(
+                    "removal search limit reached: {}",
+                    issue.reason
+                )));
+            }
+            self.attempts += 1;
+            let slot = self.packages[id].slot;
+            selection.remove(slot, id);
+            match self.satisfy(selection, depth + 1)? {
+                planned @ Outcome::Planned(_) => return Ok(planned),
+                Outcome::Blocked(reason) => last = Some(reason),
+                limited @ Outcome::Limited(_) => return Ok(limited),
+            }
+            selection.restore(slot, id);
+        }
+        let mut reason = match last {
+            Some(reason) if reason != issue.reason => {
+                format!("{}; blocked by {reason}", issue.reason)
+            }
+            _ => issue.reason,
+        };
+        if !issue.held.is_empty() {
+            let names: Vec<_> = issue
+                .held
+                .into_iter()
+                .map(|id| self.packages[id].label())
+                .collect();
+            reason.push_str(&format!(" (on hold: {})", names.join(", ")));
+        }
+        Ok(Outcome::Blocked(reason))
+    }
+
+    pub fn solve(&mut self, request: &str) -> Result<Plan> {
+        self.prepare();
+        self.attempts = 0;
+        let (target, version) = request
+            .split_once('=')
+            .map_or((request, None), |(target, version)| (target, Some(version)));
+        if version == Some("") {
+            return Err("expected a version after '='".into());
+        }
+        let (name, arch) = split_package(target)?;
+        let arch = arch.unwrap_or(&self.native);
+        let key = (name.to_owned(), self.effective_arch(arch).to_owned());
+        let slot = self.slot_ids.get(&key).copied().ok_or_else(|| format!("{target} has no real package in the installed state or supported repository indexes"))?;
+        let targets: Vec<_> = self.slots[slot]
+            .versions
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let package = &self.packages[id];
+                self.allowed[id]
+                    && (version.is_some()
+                        || package.archive.is_none()
+                        || package.priority >= self.installed_priority(slot))
+                    && (target == name || package.arch == arch)
+                    && version.is_none_or(|wanted| version_cmp(&package.version, wanted).is_eq())
+            })
+            .collect();
+        if targets.is_empty() {
+            return Err(format!(
+                "no eligible version of {request}: check pin priorities, package hold, architecture and downgrade policy"
+            )
+            .into());
+        }
+        let mut last = None;
+        for id in targets {
+            let mut selection = Selection::new(&self.slots);
+            selection.choose(slot, id, "explicit request");
+            let stages = match self.satisfy(&mut selection, 1)? {
+                Outcome::Planned(stages) => stages,
+                Outcome::Limited(reason) => return Err(reason.into()),
+                Outcome::Blocked(conflict) => {
+                    last = Some(conflict);
+                    continue;
+                }
+            };
+            return Ok(self.plan(&selection, vec![id], stages));
+        }
+        Err(format!(
+            "no install plan for {request}: {}",
+            last.unwrap_or_default()
+        )
+        .into())
+    }
+
+    fn plan(&self, selection: &Selection, targets: Vec<PackageId>, schedule: Schedule) -> Plan {
+        let reasons = selection
+            .active
+            .iter()
+            .filter_map(|&slot| Some((selection.selected[slot]?, selection.reasons[slot].clone()?)))
+            .collect();
+        Plan {
+            targets,
+            stages: schedule.stages,
+            reasons,
+            attempts: self.attempts,
+            removals: selection.removed.clone(),
+            remove_after: schedule.remove_after,
+            kept_back: Vec::new(),
+        }
+    }
+
+    fn upgrade_target(&self, request: &str) -> Result<UpgradeTarget> {
+        let (name, arch) = split_package(request)?;
+        let key = (
+            name.to_owned(),
+            self.effective_arch(arch.unwrap_or(&self.native)).to_owned(),
+        );
+        let slot = self
+            .slot_ids
+            .get(&key)
+            .copied()
+            .filter(|&slot| self.slots[slot].installed.is_some())
+            .ok_or_else(|| format!("upgrade target {request} is not installed"))?;
+        let installed_id = self.slots[slot]
+            .installed
+            .expect("upgrade target has an installed version");
+        let installed = &self.packages[installed_id];
+        if arch.is_some_and(|arch| arch != installed.arch) {
+            return Err(format!("upgrade target {request} is not installed").into());
+        }
+        if key.1 != self.native {
+            return Err(format!(
+                "foreign architecture upgrade target {request} is outside the supported indexes"
+            )
+            .into());
+        }
+        let newer: Vec<_> = self.slots[slot]
+            .versions
+            .iter()
+            .copied()
+            .filter(|&id| self.preferred_change(slot, installed_id, id))
+            .collect();
+        if newer.is_empty() {
+            return Ok(UpgradeTarget {
+                slot,
+                versions: vec![installed_id],
+            });
+        }
+        if installed.held {
+            return Err(format!("upgrade target {} is on hold", installed.label()).into());
+        }
+        let versions: Vec<_> = newer.into_iter().filter(|&id| self.allowed[id]).collect();
+        if versions.is_empty() {
+            return Err(format!(
+                "upgrade target {} is blocked by a co-installed foreign architecture",
+                installed.label()
+            )
+            .into());
+        }
+        Ok(UpgradeTarget { slot, versions })
+    }
+
+    fn choose_upgrades(
+        &mut self,
+        targets: &[UpgradeTarget],
+        selection: &mut Selection,
+        depth: usize,
+    ) -> Result<Outcome> {
+        let Some((target, rest)) = targets.split_first() else {
+            return self.satisfy(selection, depth);
+        };
+        let mut last = String::new();
+        for &id in &target.versions {
+            self.attempts += 1;
+            if self.attempts > MAX_ATTEMPTS {
+                return Err(format!(
+                    "upgrade resolution exceeded the search limit while selecting {}",
+                    self.packages[id].label()
+                )
+                .into());
+            }
+            let reason = if selection.selected[target.slot] == Some(id) {
+                "requested upgrade, no newer version in the supported indexes"
+            } else {
+                "requested upgrade"
+            };
+            let previous = selection.choose(target.slot, id, reason);
+            match self.choose_upgrades(rest, selection, depth + 1)? {
+                planned @ Outcome::Planned(_) => return Ok(planned),
+                Outcome::Blocked(reason) => last = reason,
+                limited @ Outcome::Limited(_) => return Ok(limited),
+            }
+            selection.undo(target.slot, previous);
+        }
+        Ok(Outcome::Blocked(last))
+    }
+
+    pub fn upgrade(&mut self, requests: &[&str]) -> Result<Plan> {
+        if requests.is_empty() || requests.len() > MAX_DECISIONS {
+            return Err(
+                format!("upgrade requires 1 to {MAX_DECISIONS} installed package targets").into(),
+            );
+        }
+        self.prepare();
+        self.attempts = 0;
+        let mut slots = HashSet::new();
+        let mut targets = Vec::with_capacity(requests.len());
+        for &request in requests {
+            let target = self.upgrade_target(request)?;
+            if !slots.insert(target.slot) {
+                return Err(format!("duplicate upgrade target {request}").into());
+            }
+            targets.push(target);
+        }
+        let mut selection = Selection::new(&self.slots);
+        let stages = match self.choose_upgrades(&targets, &mut selection, 0)? {
+            Outcome::Planned(stages) => stages,
+            Outcome::Limited(reason) => return Err(reason.into()),
+            Outcome::Blocked(reason) => {
+                return Err(
+                    format!("no upgrade plan for {}: {reason}", requests.join(", ")).into(),
+                );
+            }
+        };
+        let selected_targets = targets
+            .iter()
+            .map(|target| selection.selected[target.slot].expect("upgrade target was selected"))
+            .collect();
+        Ok(self.plan(&selection, selected_targets, stages))
+    }
+
+    fn preferred_change(&self, slot: usize, installed: PackageId, candidate: PackageId) -> bool {
+        let candidate = &self.packages[candidate];
+        let installed = &self.packages[installed];
+        if candidate.archive.is_none()
+            || candidate.priority <= 0
+            || candidate.priority < self.installed_priority(slot)
+        {
+            return false;
+        }
+        match version_cmp(&candidate.version, &installed.version) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => candidate.priority >= 1000,
+            std::cmp::Ordering::Equal => false,
+        }
+    }
+
+    pub fn full_upgrade(&mut self, keep: HashSet<String>, allow_remove: bool) -> Result<Plan> {
+        self.prepare();
+        self.system_keep = allow_remove.then_some(keep);
+        let mut candidates = Vec::new();
+        let mut kept_back = Vec::new();
+        for (slot, versions) in self.slots.iter().enumerate() {
+            let Some(installed) = versions.installed else {
+                continue;
+            };
+            let mut preferred = versions
+                .versions
+                .iter()
+                .copied()
+                .filter(|&id| self.preferred_change(slot, installed, id))
+                .peekable();
+            if preferred.peek().is_none() {
+                continue;
+            }
+            let preferred: Vec<_> = preferred.filter(|&id| self.allowed[id]).collect();
+            if preferred.is_empty() {
+                kept_back.push(installed);
+            } else {
+                candidates.push(UpgradeTarget {
+                    slot,
+                    versions: preferred,
+                });
+            }
+        }
+        candidates.sort_by(|a, b| {
+            let a = &self.packages[a.versions[0]];
+            let b = &self.packages[b.versions[0]];
+            a.name.cmp(&b.name).then(a.arch.cmp(&b.arch))
+        });
+        let mut selection = Selection::new(&self.slots);
+        let mut stages = Schedule::default();
+        let mut attempts = 0;
+        let mut batches = vec![candidates.as_slice()];
+        while let Some(batch) = batches.pop() {
+            if batch.is_empty() {
+                continue;
+            }
+            let mut trial = selection.clone();
+            for target in batch {
+                if trial.selected[target.slot].is_some() {
+                    trial.choose(target.slot, target.versions[0], "system upgrade");
+                }
+            }
+            self.attempts = 0;
+            let mut outcome = self.satisfy(&mut trial, 0)?;
+            attempts += self.attempts;
+            if !matches!(outcome, Outcome::Planned(_))
+                && let [target] = batch
+            {
+                for &id in &target.versions[1..] {
+                    trial = selection.clone();
+                    if trial.selected[target.slot].is_none() {
+                        break;
+                    }
+                    self.attempts = 0;
+                    trial.choose(target.slot, id, "system upgrade");
+                    outcome = self.satisfy(&mut trial, 0)?;
+                    attempts += self.attempts;
+                    if matches!(outcome, Outcome::Planned(_)) {
+                        break;
+                    }
+                }
+            }
+            if let Outcome::Planned(next) = outcome {
+                stages = next;
+                selection = trial;
+            } else if batch.len() > 1 {
+                let (first, second) = batch.split_at(batch.len() / 2);
+                batches.push(second);
+                batches.push(first);
+            }
+        }
+        let mut targets = Vec::new();
+        for target in &candidates {
+            let installed = self.slots[target.slot].installed.unwrap();
+            match selection.selected[target.slot] {
+                Some(id) if id != installed => targets.push(id),
+                Some(_) => kept_back.push(installed),
+                None => {}
+            }
+        }
+        kept_back.sort_by_key(|id| (&self.packages[*id].name, &self.packages[*id].arch));
+        self.attempts = attempts;
+        self.system_keep = None;
+        let mut plan = self.plan(&selection, targets, stages);
+        plan.kept_back = kept_back;
+        Ok(plan)
+    }
+
+    pub fn installed_version(&self, id: PackageId) -> Option<&str> {
+        self.slots[self.packages[id].slot]
+            .installed
+            .map(|id| self.packages[id].version.as_str())
+    }
+
+    pub fn install_local(&mut self, id: PackageId) -> Result<Plan> {
+        self.prepare();
+        self.attempts = 0;
+        let package = &self.packages[id];
+        if !self.allowed[id] {
+            return Err(format!("local install of {} is blocked by a hold, downgrade, or co-installed foreign architecture", package.label()).into());
+        }
+        let target = package.label();
+        let mut selection = Selection::new(&self.slots);
+        selection.choose(package.slot, id, "explicit local archive");
+        match self.satisfy(&mut selection, 1)? {
+            Outcome::Planned(stages) => Ok(self.plan(&selection, vec![id], stages)),
+            Outcome::Blocked(reason) | Outcome::Limited(reason) => {
+                Err(format!("no install plan for local {target}: {reason}").into())
+            }
+        }
+    }
+
+    fn schedule(&mut self, selection: &Selection) -> Result<Schedule> {
+        let installed: Vec<_> = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.installed)
+            .collect();
+        for &id in &installed {
+            self.ensure_rules(id)?;
+        }
+        let mut changes: Vec<_> = selection
+            .active
+            .iter()
+            .filter_map(|&slot| {
+                selection.selected[slot].filter(|&id| Some(id) != self.slots[slot].installed)
+            })
+            .collect();
+        let real_changes = changes.len();
+        if !selection.removed.is_empty() {
+            changes.push(REMOVAL_BATCH);
+        }
+        let positions: HashMap<_, _> = changes
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| (id, position))
+            .collect();
+        let mut edges = vec![Vec::new(); changes.len()];
+        let mut alternatives = Vec::new();
+        for (position, &id) in changes[..real_changes].iter().enumerate() {
+            let rules = &self.rules[&id];
+            for group in &rules.requires {
+                let selected: Vec<_> = group
+                    .providers
+                    .iter()
+                    .copied()
+                    .filter(|&provider| self.picked(selection, provider))
+                    .collect();
+                if selected
+                    .iter()
+                    .any(|provider| !positions.contains_key(provider))
+                {
+                    continue;
+                }
+                let providers = selected
+                    .iter()
+                    .map(|provider| positions[provider])
+                    .collect();
+                add_ordering(
+                    &mut edges,
+                    &mut alternatives,
+                    position,
+                    providers,
+                    group.pre,
+                    group.pre,
+                )
+                .map_err(|_| "lost a dependency while scheduling")?;
+            }
+            for &previous in &installed {
+                let slot = self.packages[previous].slot;
+                if slot == self.packages[id].slot {
+                    continue;
+                }
+                if rules.excludes.contains(&previous)
+                    || self.rules[&previous].excludes.contains(&id)
+                {
+                    let replacement = selection.selected[slot].unwrap_or(REMOVAL_BATCH);
+                    let dependency = *positions
+                        .get(&replacement)
+                        .ok_or("a conflicting installed version would remain")?;
+                    edges[position].push(Edge {
+                        dependency,
+                        needs_configuration: replacement == REMOVAL_BATCH,
+                        ordered: true,
+                    });
+                }
+            }
+        }
+        if let Some(&removal_position) = positions.get(&REMOVAL_BATCH) {
+            for &id in &installed {
+                let slot = self.packages[id].slot;
+                let Some(consumer) = selection.selected[slot] else {
+                    continue;
+                };
+                for group in &self.rules[&id].requires {
+                    let mut current = group
+                        .providers
+                        .iter()
+                        .copied()
+                        .filter(|&provider| {
+                            self.slots[self.packages[provider].slot].installed == Some(provider)
+                        })
+                        .peekable();
+                    if current.peek().is_none()
+                        || current.any(|provider| {
+                            selection.selected[self.packages[provider].slot].is_some()
+                        })
+                    {
+                        continue;
+                    }
+                    let mut safe_before: Vec<_> = group
+                        .providers
+                        .iter()
+                        .filter(|&&provider| self.picked(selection, provider))
+                        .filter_map(|provider| positions.get(provider).copied())
+                        .collect();
+                    if consumer != id {
+                        safe_before.extend(positions.get(&consumer).copied());
+                    }
+                    safe_before.sort_unstable();
+                    safe_before.dedup();
+                    add_ordering(
+                        &mut edges,
+                        &mut alternatives,
+                        removal_position,
+                        safe_before,
+                        true,
+                        true,
+                    )
+                    .map_err(|_| {
+                        format!(
+                            "removing packages would leave {} without {}",
+                            self.packages[id].label(),
+                            group.expression
+                        )
+                    })?;
+                }
+            }
+        }
+        let mut indices = vec![0; alternatives.len()];
+        let mut result = schedule_stages(&changes, &edges);
+        for _ in 1..MAX_ATTEMPTS {
+            if result.is_ok() {
+                break;
+            }
+            let mut advanced = false;
+            for ((node, edge, providers), index) in alternatives.iter().zip(&mut indices).rev() {
+                *index += 1;
+                if *index == providers.len() {
+                    *index = 0;
+                    edges[*node][*edge].dependency = providers[0];
+                    continue;
+                }
+                edges[*node][*edge].dependency = providers[*index];
+                advanced = true;
+                break;
+            }
+            if !advanced {
+                break;
+            }
+            result = schedule_stages(&changes, &edges);
+        }
+        let combined = result.map_err(|(package, dependency)| {
+            let label = |id: PackageId| if id == REMOVAL_BATCH { "removal batch".to_owned() } else { self.packages[id].label() };
+            format!("no supported dpkg ordering: {} and {} form a Pre-Depends or replacement ordering cycle",
+                label(package), label(dependency))
+        })?;
+        let mut schedule = Schedule::default();
+        for mut stage in combined {
+            if let Some(marker) = stage.iter().position(|&id| id == REMOVAL_BATCH) {
+                stage.remove(marker);
+                schedule.remove_after = schedule.stages.len();
+            }
+            if !stage.is_empty() {
+                schedule.stages.push(stage);
+            }
+        }
+        Ok(schedule)
+    }
+}
+
+fn add_ordering(
+    edges: &mut [Vec<Edge>],
+    alternatives: &mut Vec<(usize, usize, Vec<usize>)>,
+    position: usize,
+    providers: Vec<usize>,
+    needs_configuration: bool,
+    ordered: bool,
+) -> std::result::Result<(), ()> {
+    let dependency = *providers.first().ok_or(())?;
+    if providers.len() > 1 {
+        alternatives.push((position, edges[position].len(), providers));
+    }
+    edges[position].push(Edge {
+        dependency,
+        needs_configuration,
+        ordered,
+    });
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    dependency: usize,
+    needs_configuration: bool,
+    ordered: bool,
+}
+
+fn visit(node: usize, graph: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
+    if visited[node] {
+        return;
+    }
+    visited[node] = true;
+    for &next in &graph[node] {
+        visit(next, graph, visited, order);
+    }
+    order.push(node);
+}
+
+fn schedule_stages(
+    changes: &[PackageId],
+    edges: &[Vec<Edge>],
+) -> std::result::Result<Vec<Vec<PackageId>>, (PackageId, PackageId)> {
+    // Condense ordinary dependency cycles so dpkg can configure them together.
+    let graph: Vec<Vec<_>> = edges
+        .iter()
+        .map(|row| row.iter().map(|edge| edge.dependency).collect())
+        .collect();
+    let mut reversed = vec![Vec::new(); graph.len()];
+    for (node, row) in graph.iter().enumerate() {
+        for &dependency in row {
+            reversed[dependency].push(node);
+        }
+    }
+    let mut order = Vec::new();
+    let mut visited = vec![false; graph.len()];
+    for node in 0..graph.len() {
+        visit(node, &graph, &mut visited, &mut order);
+    }
+    visited.fill(false);
+    let mut component_of = vec![0; graph.len()];
+    let mut components = Vec::new();
+    for &node in order.iter().rev() {
+        if visited[node] {
+            continue;
+        }
+        let mut component = Vec::new();
+        visit(node, &reversed, &mut visited, &mut component);
+        for &member in &component {
+            component_of[member] = components.len();
+        }
+        components.push(component);
+    }
+    let mut stages: Vec<Vec<_>> = Vec::new();
+    let mut levels = vec![0; components.len()];
+    for (index, component) in components.iter().enumerate().rev() {
+        let mut level = 0;
+        for &node in component {
+            for &edge in &edges[node] {
+                let dependency = component_of[edge.dependency];
+                if index == dependency {
+                    if edge.ordered {
+                        return Err((changes[node], changes[edge.dependency]));
+                    }
+                } else {
+                    level = level.max(levels[dependency] + usize::from(edge.needs_configuration));
+                }
+            }
+        }
+        levels[index] = level;
+        if stages.len() <= level {
+            stages.resize_with(level + 1, Vec::new);
+        }
+        stages[level].extend(component.iter().map(|&node| changes[node]));
+    }
+    Ok(stages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIRROR: &str = "https://example.invalid";
+
+    fn installed(name: &str, relations: &str) -> String {
+        format!(
+            "Package: {name}\nStatus: install ok installed\nVersion: 1\nArchitecture: amd64\n{relations}\n\n"
+        )
+    }
+
+    fn available(name: &str, version: &str, relations: &str) -> String {
+        format!(
+            "Package: {name}\nVersion: {version}\nArchitecture: amd64\nFilename: pool/{name}_{version}.deb\nSHA256: {}\nSize: 10\n{relations}\n\n",
+            "a".repeat(64)
+        )
+    }
+
+    fn names(solver: &Solver, plan: &Plan) -> Vec<Vec<String>> {
+        plan.stages
+            .iter()
+            .map(|stage| {
+                stage
+                    .iter()
+                    .map(|&id| solver.packages[id].label())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tries_a_versioned_virtual_alternative_after_conflict() -> Result<()> {
+        let mut solver = Solver::new("amd64", &installed("bb-system", ""))?;
+        let index = available("aa-app", "1", "Depends: cap-a (>= 2) | cap-b (>= 2)")
+            + &available(
+                "aa-provider",
+                "3",
+                "Provides: cap-a (= 3)\nConflicts: bb-system",
+            )
+            + &available("bb-provider", "4", "Provides: cap-b")
+            + &available("cc-provider", "3", "Provides: cap-b (= 1)")
+            + &available("dd-provider", "2", "Provides: cap-b (= 2)");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(
+            names(&solver, &plan),
+            [["dd-provider:amd64=2", "aa-app:amd64=1"]]
+        );
+        assert!(plan.attempts >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn backtracks_to_avoid_breaking_an_installed_reverse_dependency() -> Result<()> {
+        let status =
+            installed("aa-library", "") + &installed("aa-existing", "Depends: aa-library (= 1)");
+        let mut solver = Solver::new("amd64", &status)?;
+        let index = available("aa-app", "1", "Depends: aa-library (>= 2) | aa-extra")
+            + &available("aa-library", "2", "")
+            + &available("aa-extra", "1", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(
+            names(&solver, &plan),
+            [["aa-extra:amd64=1", "aa-app:amd64=1"]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schedules_pre_depends_and_ordinary_cycles() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index = available("aa-app", "1", "Pre-Depends: aa-prep")
+            + &available("aa-prep", "1", "Depends: aa-peer")
+            + &available("aa-peer", "1", "Depends: aa-prep");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        let mut stages = names(&solver, &plan);
+        stages[0].sort();
+        assert_eq!(
+            stages,
+            vec![
+                vec!["aa-peer:amd64=1", "aa-prep:amd64=1"],
+                vec!["aa-app:amd64=1"]
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tries_another_provider_if_pre_depends_cannot_be_ordered() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index = available("aa-app", "1", "Pre-Depends: aa-prep | bb-prep")
+            + &available("aa-prep", "1", "Depends: aa-app")
+            + &available("bb-prep", "1", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(
+            names(&solver, &plan),
+            vec![vec!["bb-prep:amd64=1"], vec!["aa-app:amd64=1"]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn orders_the_other_predependency_when_both_providers_are_selected() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        let index = available(
+            "aa-app",
+            "1",
+            "Pre-Depends: aa-prep | bb-prep\nDepends: aa-prep, bb-prep",
+        ) + &available("aa-prep", "1", "Depends: aa-app")
+            + &available("bb-prep", "1", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        let stages = names(&solver, &plan);
+        assert_eq!(stages[0], ["bb-prep:amd64=1"]);
+        assert_eq!(stages[1].len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn system_upgrade_removes_only_when_allowed_and_keeps_protected_packages() -> Result<()> {
+        let status =
+            installed("aa-app", "") + &installed("bb-old", "") + &installed("cc-independent", "");
+        let index =
+            available("aa-app", "2", "Conflicts: bb-old") + &available("cc-independent", "2", "");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let full = solver.full_upgrade(HashSet::new(), true)?;
+        assert_eq!(solver.packages[full.removals[0]].name, "bb-old");
+        assert_eq!(full.targets.len(), 2);
+        let safe = solver.full_upgrade(HashSet::new(), false)?;
+        assert!(safe.removals.is_empty());
+        assert_eq!(solver.packages[safe.kept_back[0]].name, "aa-app");
+        assert_eq!(solver.packages[safe.targets[0]].name, "cc-independent");
+        let protected = solver.full_upgrade(HashSet::from(["bb-old:amd64".into()]), true)?;
+        assert!(protected.removals.is_empty());
+        assert_eq!(solver.packages[protected.kept_back[0]].name, "aa-app");
+        Ok(())
+    }
+
+    #[test]
+    fn system_upgrade_configures_an_alternative_before_removal() -> Result<()> {
+        let status = installed("aa-app", "")
+            + &installed("bb-old", "")
+            + &installed("cc-client", "Depends: bb-old | dd-new");
+        let index = available("aa-app", "2", "Conflicts: bb-old\nDepends: dd-new")
+            + &available("dd-new", "1", "");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.full_upgrade(HashSet::new(), true)?;
+        assert_eq!(plan.remove_after, 1);
+        assert_eq!(solver.packages[plan.removals[0]].name, "bb-old");
+        assert_eq!(
+            names(&solver, &plan),
+            [vec!["dd-new:amd64=1"], vec!["aa-app:amd64=2"]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_a_breaking_dependency_before_its_consumer() -> Result<()> {
+        let mut solver = Solver::new("amd64", &installed("aa-library", ""))?;
+        let index = available(
+            "aa-app",
+            "1",
+            "Depends: aa-library\nBreaks: aa-library (<<2)",
+        ) + &available("aa-library", "2", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.solve("aa-app")?;
+        assert_eq!(
+            names(&solver, &plan),
+            [["aa-library:amd64=2", "aa-app:amd64=1"]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_upgrade_held_packages() -> Result<()> {
+        let status = installed("aa-library", "").replace("Status: install", "Status: hold");
+        let mut solver = Solver::new("amd64", &status)?;
+        let index = available("aa-app", "1", "Depends: aa-library (>= 2)")
+            + &available("aa-library", "2", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        assert!(
+            solver
+                .solve("aa-app")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("aa-library (>= 2)")
+        );
+        assert!(solver.solve("aa-library=2").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn co_upgrades_targets_and_backtracks_across_target_versions() -> Result<()> {
+        let status =
+            installed("aa-app", "Depends: aa-library (= 1)") + &installed("aa-library", "");
+        let mut solver = Solver::new("amd64", &status)?;
+        let index = available("aa-app", "2", "Depends: aa-library (= 2)")
+            + &available("aa-library", "2", "")
+            + &available("aa-library", "3", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.upgrade(&["aa-app", "aa-library"])?;
+        assert_eq!(
+            names(&solver, &plan),
+            [["aa-library:amd64=2", "aa-app:amd64=2"]]
+        );
+        assert_eq!(
+            plan.targets
+                .iter()
+                .map(|&id| solver.packages[id].label())
+                .collect::<Vec<_>>(),
+            ["aa-app:amd64=2", "aa-library:amd64=2"]
+        );
+        assert!(solver.upgrade(&["aa-app", "aa-app:amd64"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_a_held_target_and_held_dependency() -> Result<()> {
+        let status = installed("aa-app", "Depends: aa-library (= 1)")
+            + &installed("aa-library", "").replace("Status: install", "Status: hold");
+        let mut solver = Solver::new("amd64", &status)?;
+        let index = available("aa-app", "2", "Depends: aa-library (= 2)")
+            + &available("aa-library", "2", "")
+            + &available("aa-other", "2", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        for targets in [vec!["aa-app", "aa-library"], vec!["aa-app"]] {
+            let error = solver
+                .upgrade(&targets)
+                .err()
+                .expect("held upgrade must be rejected");
+            let reason = error.to_string();
+            assert!(reason.contains("aa-library:amd64=1") && reason.contains("on hold"));
+        }
+        assert!(
+            solver
+                .upgrade(&["aa-other"])
+                .err()
+                .expect("requires an installed package")
+                .to_string()
+                .contains("not installed")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_a_requested_package_if_the_repository_only_has_an_older_version() -> Result<()> {
+        let status = installed("aa-live", "").replace("Version: 1", "Version: 2");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&available("aa-live", "1", ""), "trixie", MIRROR)?;
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert!(plan.stages.is_empty());
+        assert_eq!(solver.packages[plan.targets[0]].label(), "aa-live:amd64=2");
+        Ok(())
+    }
+}

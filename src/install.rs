@@ -1,0 +1,522 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::config::Sources;
+use crate::control::{field, records, version_cmp};
+use crate::install_plan::{self, Binding, Request, SavedPlan};
+use crate::marks::Marks;
+use crate::plan_file::{self, Action, Journal, Operation, PlanFile};
+use crate::policy::Policy;
+use crate::solver::{Plan, Solver};
+use crate::system::{automatic_marks, is_automatic, keep_entries, keep_policy};
+use crate::transaction::{FrontendLock, status_versions};
+use crate::{Result, Scratch, capture, command, repo, run, sha256_bytes, sha256_file};
+
+const STATUS: &str = "/var/lib/dpkg/status";
+
+struct Installation {
+    solver: Solver,
+    plan: Plan,
+    binding: Binding,
+    status: String,
+    automatic: Option<String>,
+    operation: Operation,
+    document: String,
+}
+
+fn stage_archives(solver: &Solver, plan: &Plan, work: &Path) -> Result<HashMap<usize, PathBuf>> {
+    let mut files = HashMap::new();
+    for &id in plan.stages.iter().flatten() {
+        let package = &solver.packages[id];
+        let directory = work.join(id.to_string());
+        fs::create_dir(&directory)?;
+        let archive = package
+            .archive
+            .as_ref()
+            .ok_or("planned package lacks a download archive")?;
+        let file = archive.stage(&directory)?;
+        let control = capture(command("dpkg-deb").arg("--field").arg(&file))?;
+        let control = records(&control).next().ok_or("empty .deb control data")?;
+        for (name, expected) in [
+            ("Package", &package.name),
+            ("Version", &package.version),
+            ("Architecture", &package.arch),
+        ] {
+            if field(&control, name)? != expected {
+                return Err(format!(
+                    "{name} of verified archive disagrees with the index for {}",
+                    package.label()
+                )
+                .into());
+            }
+        }
+        println!("Verified {} [{}]", package.label(), archive.suite);
+        files.insert(id, file);
+    }
+    Ok(files)
+}
+
+fn execute_stages(
+    transaction: &Installation,
+    files: &HashMap<usize, PathBuf>,
+    journal: &mut Journal,
+) -> Result<()> {
+    let Installation {
+        solver,
+        plan,
+        status,
+        automatic,
+        operation,
+        binding,
+        ..
+    } = transaction;
+    let native = &binding.native;
+    let operation_name = operation.name();
+    for step in 0..=plan.stages.len() {
+        if step == plan.remove_after && !plan.removals.is_empty() {
+            let packages: Vec<_> = plan
+                .removals
+                .iter()
+                .map(|&id| {
+                    let package = &solver.packages[id];
+                    if package.arch == "all" {
+                        package.name.clone()
+                    } else {
+                        format!("{}:{}", package.name, package.arch)
+                    }
+                })
+                .collect();
+            run(command("dpkg")
+                .env("DPKG_FRONTEND_LOCKED", "1")
+                .args(["--no-act", "--log=/dev/null", "--remove", "--"])
+                .args(&packages))
+            .map_err(|error| format!("dpkg rejected the full-upgrade removals: {error}"))?;
+            journal.event("removals\tstarted")?;
+            run(command("dpkg").env("DPKG_FRONTEND_LOCKED", "1")
+            .args(["--remove", "--"]).args(&packages))
+            .map_err(|error| format!("dpkg stopped during full-upgrade removals: {error}. Inspect dpkg status before retrying."))?;
+            journal.event("removals\tcompleted")?;
+        }
+        let Some(stage) = plan.stages.get(step) else {
+            break;
+        };
+        let paths: Vec<_> = stage.iter().map(|id| &files[id]).collect();
+        let downgrade = if stage.iter().any(|&id| {
+            solver
+                .installed_version(id)
+                .is_some_and(|version| version_cmp(&solver.packages[id].version, version).is_lt())
+        }) {
+            "--force-downgrade"
+        } else {
+            "--refuse-downgrade"
+        };
+        let mut preview = command("dpkg");
+        preview
+            .env("DPKG_FRONTEND_LOCKED", "1")
+            .args(["--no-act", "--log=/dev/null", downgrade, "--install", "--"])
+            .args(&paths);
+        run(&mut preview).map_err(|error| {
+            format!("dpkg rejected {operation_name} stage {}: {error}", step + 1)
+        })?;
+        println!("Applying stage {}/{}", step + 1, plan.stages.len());
+        journal.event(&format!("stage\t{}\tstarted", step + 1))?;
+        let mut install = command("dpkg");
+        install
+            .env("DPKG_FRONTEND_LOCKED", "1")
+            .args([downgrade, "--install", "--"])
+            .args(&paths);
+        run(&mut install).map_err(|error| format!("dpkg stopped during {operation_name} stage {}: {error}. Inspect dpkg status before retrying.", step + 1))?;
+        journal.event(&format!("stage\t{}\tcompleted", step + 1))?;
+    }
+    let installed = status_versions(status, native)?;
+    let mut expected = installed.clone();
+    for &id in &plan.removals {
+        let package = &solver.packages[id];
+        let arch = if package.arch == "all" {
+            native
+        } else {
+            &package.arch
+        };
+        expected.remove(&(package.name.clone(), arch.clone()));
+    }
+    for &id in plan.stages.iter().flatten() {
+        let package = &solver.packages[id];
+        let arch = if package.arch == "all" {
+            native
+        } else {
+            &package.arch
+        };
+        expected.insert(
+            (package.name.clone(), arch.to_owned()),
+            package.version.clone(),
+        );
+    }
+    let current = fs::read_to_string(STATUS)?;
+    if status_versions(&current, native)? != expected {
+        return Err(
+            "installed package state differs from the fuc plan; inspect dpkg status".into(),
+        );
+    }
+    let dependencies = plan
+        .stages
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&id| !plan.targets.contains(&id) && solver.installed_version(id).is_none())
+        .map(|id| &solver.packages[id]);
+    journal.event("package-marks\tstarted")?;
+    let root = Path::new("/");
+    let mut marks = Marks::read(root, native, &current)?;
+    for dependency in dependencies {
+        marks.set(&dependency.name, &dependency.arch, native, true);
+    }
+    if let Some(before) = automatic {
+        let after = marks.canonical(native);
+        let before = before.split_whitespace().collect();
+        let after = after.split_whitespace().collect();
+        for (name, arch) in installed.keys().filter(|key| expected.contains_key(*key)) {
+            if is_automatic(name, arch, &before, native) != is_automatic(name, arch, &after, native)
+            {
+                return Err(format!(
+                    "dpkg finished, but the existing install mark for {name}:{arch} changed"
+                )
+                .into());
+            }
+        }
+    } else {
+        let requested = &solver.packages[plan.targets[0]];
+        marks.set(&requested.name, &requested.arch, native, false);
+    }
+    marks
+        .write(root)
+        .map_err(|error| format!("dpkg finished, but writing fuc package marks failed: {error}"))?;
+    journal.event("package-marks\tcompleted")?;
+    Ok(())
+}
+
+impl Installation {
+    fn prepare(
+        cache: &Path,
+        request: &Request<'_>,
+        work: &Path,
+        saved: Option<&SavedPlan<'_>>,
+    ) -> Result<Self> {
+        request.check()?;
+        let started = Instant::now();
+        let operation = request.operation();
+        let native = repo::native_arch()?;
+        let status = fs::read_to_string(STATUS)?;
+        let policy = Policy::load()?;
+        let keep = (operation == Operation::FullUpgrade)
+            .then(|| keep_policy(Path::new("/")))
+            .transpose()?;
+        let automatic = upgrades_system(operation)
+            .then(|| {
+                Marks::read(Path::new("/"), &native, &status).map(|marks| marks.canonical(&native))
+            })
+            .transpose()?;
+        let mut binding = Binding {
+            native: native.clone(),
+            status_sha256: sha256_bytes(status.as_bytes())?,
+            indexes_sha256: "-".to_owned(),
+            automatic_sha256: marks_digest(automatic.as_deref())?,
+            local_sha256: None,
+            configuration_sha256: configuration(&native, &policy, keep.as_deref())?,
+        };
+        let mut solver = Solver::with_policy(&binding.native, &status, &policy)?;
+        let plan = match request {
+            Request::Local(path) => {
+                let local = work.join("input.deb");
+                let archive = repo::Archive::read_local(Path::new(path), &local)?;
+                binding.local_sha256 = Some(archive.sha256().to_owned());
+                if saved.is_some_and(|saved| saved.binding.local_sha256 != binding.local_sha256) {
+                    return Err("local archive changed; save a new plan".into());
+                }
+                let control = capture(command("dpkg-deb").arg("--field").arg(&local))?;
+                let record = records(&control).next().ok_or("empty .deb control data")?;
+                let id = solver.add_local(&record, archive)?;
+                match solver.install_local(id) {
+                    Ok(plan) => plan,
+                    Err(local_error) => {
+                        binding.indexes_sha256 = index_catalog(
+                            cache,
+                            work,
+                            &native,
+                            &mut solver,
+                            &policy,
+                        )
+                        .map_err(|indexes| {
+                            format!("{local_error}. Cannot load repository dependencies: {indexes}")
+                        })?;
+                        solver.install_local(id)?
+                    }
+                }
+            }
+            Request::Install(_) | Request::Upgrade(_) | Request::FullUpgrade { .. } => {
+                binding.indexes_sha256 = index_catalog(cache, work, &native, &mut solver, &policy)?;
+                if let Some(saved) = saved {
+                    saved.binding.check(&binding, operation)?;
+                }
+                let solve_started = Instant::now();
+                if profile() {
+                    eprintln!(
+                        "State and repository: {:.3}s",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                let plan = match request {
+                    Request::Install(package) => solver.solve(package)?,
+                    Request::Upgrade(packages) => solver.upgrade(packages)?,
+                    Request::FullUpgrade { allow_remove } => solver.full_upgrade(
+                        keep_entries(keep.as_deref().unwrap_or_default())?
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                        *allow_remove,
+                    )?,
+                    Request::Local(_) => unreachable!("handled above"),
+                };
+                if profile() {
+                    eprintln!(
+                        "Dependency resolution: {:.3}s",
+                        solve_started.elapsed().as_secs_f64()
+                    );
+                }
+                plan
+            }
+        };
+        let document = install_plan::render(request, &binding, &solver, &plan)?;
+        if let Some(saved) = saved {
+            saved.binding.check(&binding, operation)?;
+            saved.verify_document(&document)?;
+        }
+        Ok(Self {
+            solver,
+            plan,
+            binding,
+            status,
+            automatic,
+            operation,
+            document,
+        })
+    }
+
+    fn print(&self) {
+        let Self { solver, plan, .. } = self;
+        if !upgrades_system(self.operation) {
+            println!(
+                "Target: {} (fuc solver, {} dependency choices tried)",
+                solver.packages[plan.targets[0]].label(),
+                plan.attempts
+            );
+        } else {
+            println!(
+                "Upgrade targets (fuc solver, {} choices tried)",
+                plan.attempts
+            );
+            for &target in &plan.targets {
+                println!(
+                    "  {} [{}]",
+                    solver.packages[target].label(),
+                    plan.reasons[&target]
+                );
+            }
+        }
+        for &id in &plan.removals {
+            println!(
+                "  Remove {} [{}]",
+                solver.packages[id].label(),
+                if plan.remove_after == 0 {
+                    "before installation".to_owned()
+                } else {
+                    format!("after stage {}", plan.remove_after)
+                }
+            );
+        }
+        for &id in &plan.kept_back {
+            println!(
+                "  Keep back {} [held or no compatible plan]",
+                solver.packages[id].label()
+            );
+        }
+        for (step, stage) in plan.stages.iter().enumerate() {
+            println!("Stage {}", step + 1);
+            for &id in stage {
+                let package = &solver.packages[id];
+                let operation = solver.installed_version(id).map_or_else(
+                    || "Install".to_owned(),
+                    |version| match version_cmp(&package.version, version) {
+                        std::cmp::Ordering::Equal => "Reinstall".to_owned(),
+                        std::cmp::Ordering::Greater => format!("Upgrade from {version} to"),
+                        std::cmp::Ordering::Less => format!(
+                            "Downgrade from {version} to [pin priority {}]",
+                            package.priority
+                        ),
+                    },
+                );
+                println!("  {operation} {} [{}]", package.label(), plan.reasons[&id]);
+            }
+        }
+        if plan.stages.is_empty() && self.operation == Operation::Install {
+            println!("The selected version is already installed.");
+        } else if plan.stages.is_empty() {
+            println!("No upgrades in the supported indexes for the requested packages.");
+        }
+    }
+
+    fn execute(&self, cache: &Path, work: &Path) -> Result<()> {
+        let files = stage_archives(&self.solver, &self.plan, work)?;
+        let root = Path::new("/");
+        let _lock = FrontendLock::acquire(root)?;
+        let native = repo::native_arch()?;
+        let marks = upgrades_system(self.operation)
+            .then(|| automatic_marks(root))
+            .transpose()?;
+        let keep = (self.operation == Operation::FullUpgrade)
+            .then(|| keep_policy(root))
+            .transpose()?;
+        self.binding.check(
+            &Binding {
+                configuration_sha256: configuration(&native, &Policy::load()?, keep.as_deref())?,
+                native,
+                status_sha256: sha256_file(Path::new(STATUS))?,
+                indexes_sha256: if self.binding.indexes_sha256 == "-" {
+                    "-".to_owned()
+                } else {
+                    repo::bundle_digest(cache)?
+                },
+                automatic_sha256: marks_digest(marks.as_deref())?,
+                // The staged local archive was checked against this digest before taking the lock.
+                local_sha256: self.binding.local_sha256.clone(),
+            },
+            self.operation,
+        )?;
+        if self.operation == Operation::FullUpgrade
+            && self.plan.stages.is_empty()
+            && self.plan.removals.is_empty()
+        {
+            return Ok(());
+        }
+        let mut journal = Journal::open(root, self.operation, &self.document)?;
+        println!("Transaction journal: {}", journal.path.display());
+        let result = execute_stages(self, &files, &mut journal);
+        journal.finish(result)
+    }
+}
+
+fn index_catalog(
+    cache: &Path,
+    work: &Path,
+    native: &str,
+    solver: &mut Solver,
+    policy: &Policy,
+) -> Result<String> {
+    let started = Instant::now();
+    let hash = repo::snapshot_bundle(cache, &work.join(repo::INDEX_BUNDLE))?;
+    if profile() {
+        eprintln!(
+            "Repository snapshot: {:.3}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    let started = Instant::now();
+    let mut parse = std::time::Duration::ZERO;
+    repo::visit_indexes(work, work, native, &mut |text, source| {
+        let started = Instant::now();
+        let result = solver.add_catalog(text, source, policy);
+        parse += started.elapsed();
+        result
+    })?;
+    if profile() {
+        eprintln!(
+            "Signature checks and decompression: {:.3}s",
+            started.elapsed().saturating_sub(parse).as_secs_f64()
+        );
+        eprintln!("Repository catalog parsing: {:.3}s", parse.as_secs_f64());
+    }
+    Ok(hash)
+}
+
+fn profile() -> bool {
+    std::env::var_os("FUC_PROFILE").is_some_and(|value| value == "1")
+}
+
+fn upgrades_system(operation: Operation) -> bool {
+    matches!(operation, Operation::Upgrade | Operation::FullUpgrade)
+}
+
+fn configuration(native: &str, policy: &Policy, keep: Option<&str>) -> Result<Option<String>> {
+    let sources = Sources::load(native)?;
+    if !sources.custom && policy.digest().is_none() && keep.is_none() {
+        return Ok(None);
+    }
+    let trust = if sources.custom || keep.is_some() {
+        sources.trust()?
+    } else {
+        String::new()
+    };
+    sha256_bytes(
+        format!(
+            "{trust}\n{}\n{}",
+            policy.digest().unwrap_or(""),
+            keep.unwrap_or("")
+        )
+        .as_bytes(),
+    )
+    .map(Some)
+}
+
+fn marks_digest(marks: Option<&str>) -> Result<Option<String>> {
+    marks
+        .map(|marks| sha256_bytes(marks.as_bytes()))
+        .transpose()
+}
+
+pub fn install(cache: &Path, request: &str, action: Action<'_>) -> Result<()> {
+    if request.contains('/') || request.ends_with(".deb") {
+        let path = fs::canonicalize(request)?;
+        let path = path.to_str().ok_or("local .deb path must be UTF-8")?;
+        return run_transaction(cache, &Request::Local(path), action);
+    }
+    run_transaction(cache, &Request::Install(request), action)
+}
+
+pub fn upgrade(cache: &Path, packages: &[&str], action: Action<'_>) -> Result<()> {
+    run_transaction(cache, &Request::Upgrade(packages.to_vec()), action)
+}
+
+pub fn full_upgrade(cache: &Path, allow_remove: bool, action: Action<'_>) -> Result<()> {
+    run_transaction(cache, &Request::FullUpgrade { allow_remove }, action)
+}
+
+fn run_transaction(cache: &Path, request: &Request<'_>, action: Action<'_>) -> Result<()> {
+    let scratch = Scratch::new(&std::env::temp_dir())?;
+    let installation = Installation::prepare(cache, request, &scratch.path, None)?;
+    installation.print();
+    let name = if request.operation() == Operation::LocalInstall {
+        "install"
+    } else {
+        request.operation().name()
+    };
+    match action {
+        Action::Preview => {
+            println!("Preview only. Use {name} with --plan-out FILE to save this plan.")
+        }
+        Action::Save(path) => {
+            plan_file::save(path, &installation.document)?;
+            println!("Saved {name} plan: {}", path.display());
+        }
+        Action::Apply => installation.execute(cache, &scratch.path)?,
+    }
+    Ok(())
+}
+
+pub fn apply(cache: &Path, file: &PlanFile) -> Result<()> {
+    let saved = SavedPlan::parse(file)?;
+    let scratch = Scratch::new(&std::env::temp_dir())?;
+    let installation = Installation::prepare(cache, &saved.request, &scratch.path, Some(&saved))?;
+    installation.print();
+    installation.execute(cache, &scratch.path)
+}

@@ -1,0 +1,113 @@
+# fuc
+
+fuc is a package manager for Debian 13 on WSL. It resolves dependencies, verifies signed repositories, and gives you a plan to review before it changes your system. It uses `dpkg` to apply package changes and runs independently of APT.
+
+## Getting started
+
+Build from source on Debian 13 with `rustup`, `gcc`, and `libc6-dev`. The toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). At runtime, fuc uses `dpkg`, `util-linux`, `debian-archive-keyring`, `curl`, `gpgv`, `xz-utils`, `gzip`, `coreutils`, and `ca-certificates`. Regular-expression pins also use `grep`.
+
+```sh
+cargo build --release --locked
+sudo install -m 0755 target/release/fuc /usr/local/bin/fuc
+```
+
+Refresh the package index and try an install preview.
+
+```sh
+fuc update
+fuc search jq
+fuc install jq
+```
+
+Use `fuc --help` for the command list. Run `fuc download jq` to fetch a verified archive, or add `=VERSION` to an install or download request to select a specific version.
+
+## Review and apply changes
+
+Install, upgrade, and remove commands preview changes by default. A saved plan records the package versions, why they were selected, and the order in which they will be applied.
+
+```sh
+fuc install jq --plan-out jq.plan
+cat jq.plan
+sudo fuc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/fuc" apply jq.plan
+```
+
+The cache defaults to `$XDG_CACHE_HOME/fuc` or `$HOME/.cache/fuc`. Passing the path explicitly under `sudo` lets root use the same cache as your regular account. When you apply a plan, fuc checks the state it was built from, verifies the archives, and takes the dpkg frontend lock before making changes. Save a fresh plan if the package state, repository snapshot, or relevant configuration has changed.
+
+To install a local archive, use `fuc install ./package.deb --plan-out local.plan` and apply it the same way. A local package can be installed offline when its dependencies are already satisfied.
+
+### Upgrade the system
+
+| Command | What it previews |
+| --- | --- |
+| `fuc upgradable` | Candidate versions for installed packages, including holds |
+| `fuc upgrade jq libjq1` | A joint upgrade of the named packages |
+| `fuc upgrade` | A system upgrade that keeps installed packages and can add dependencies |
+| `fuc full-upgrade` | A system upgrade that can also remove conflicting packages |
+
+Full upgrades protect held and essential packages, as well as packages listed in `/etc/fuc/keep`. If an upgrade needs a replacement for a package it will remove, fuc can install the replacement first. Packages that cannot be upgraded in a supported order are kept back. Use `--no-remove` to require a removal-free full-upgrade plan.
+
+### Inspect and remove packages
+
+Run `fuc why PACKAGE` to see which installed packages depend on it and which alternatives already satisfy those dependencies. Use `fuc orphans` to list automatically installed packages that are no longer required. Package names can be qualified as `name:arch` where needed.
+
+```sh
+fuc remove jq --with-new-orphans --plan-out jq.remove
+sudo fuc apply jq.remove
+```
+
+The optional cleanup covers automatic packages orphaned by this removal. List packages you want to protect in `/etc/fuc/keep`, one per line, with optional `#` comments.
+
+Transactions are logged in `/var/lib/fuc/transactions/`. If a maintainer script fails, check dpkg's current state before retrying. Earlier steps may have completed.
+
+## Repositories
+
+By default, fuc uses the `main` component of Debian's `trixie`, `trixie-updates`, and `trixie-security` repositories. It verifies Release signatures and checks the hashes of package indexes and downloaded archives. Unchanged index data is reused on subsequent updates.
+
+To add a third-party repository, save a deb822 file such as `/etc/fuc/sources.list.d/example.sources`. Point `Signed-By` to the public key published by the repository operator.
+
+```deb822
+Types: deb
+URIs: https://packages.example.org/debian
+Suites: stable
+Components: main
+Signed-By: /etc/fuc/keyrings/example.asc
+```
+
+Run `fuc update` after changing sources. The configuration directory also accepts `.list` files with a `signed-by` option. Use `/etc/fuc/sources.list` to take control of the full source list, including whether to use the built-in Debian entries.
+
+fuc accepts binary and ASCII-armored keyrings, inline deb822 keys, and signer fingerprints. Signed repositories can publish `InRelease` or a separate `Release.gpg` signature. For a flat repository, use an exact-path suite such as `./` and omit `Components`.
+
+### Pin package versions
+
+Use `/etc/fuc/preferences` or a `.pref` file under `/etc/fuc/preferences.d/`. This example opts one package into a third-party repository and excludes that repository for other packages.
+
+```text
+Package: example-client
+Pin: origin packages.example.org
+Pin-Priority: 700
+
+Package: *
+Pin: origin packages.example.org
+Pin-Priority: -1
+```
+
+Pins can match versions, source versions, repository hostnames, or signed release metadata. Select packages by name, architecture, source package, glob, or regular expression. To prefer a release, put its name in `/etc/fuc/default-release`.
+
+Run `fuc policy PACKAGE` to see available versions and their priorities. Higher priorities win, with the newer version preferred when priorities are equal. Negative priorities exclude a candidate. A priority of 1000 or higher can permit a downgrade.
+
+## Carry over APT install marks
+
+On an existing Debian system, run `sudo fuc mark import-apt` to seed fuc's automatic install marks from APT. Repeat imports leave the existing fuc state intact. Use `fuc mark showauto`, `showmanual`, and `showhold` to inspect the result. Holds are shared through dpkg.
+
+## Scope and development
+
+fuc manages signed binary packages for the native architecture and `all`. Its solver handles versioned dependencies, alternatives, virtual packages, `Pre-Depends`, `Conflicts`, and `Breaks`. Support for `Recommends`, `Suggests`, phased updates, foreign-architecture installs, and system-wide autoremove is outside the current scope. On complex dependency graphs, fuc can choose a different upgrade plan from APT.
+
+The Rust code has no third-party crate dependencies.
+
+```sh
+cargo test --locked
+sudo cargo test --locked -- --ignored
+```
+
+The ignored integration test exercises dpkg against a temporary root.

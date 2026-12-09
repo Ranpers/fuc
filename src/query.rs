@@ -1,0 +1,462 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::Sources;
+use crate::control::{field, records, split_package, version_cmp};
+use crate::policy::{Policy, compare};
+use crate::repo::{self, INDEX_BUNDLE, ScanValidity};
+use crate::system::STATUS_PATH;
+use crate::{Result, Scratch, capture, command, sha256_bytes};
+
+const QUERY_FILE: &str = "query-index-v2";
+const MAX_QUERY: u64 = 32 * 1024 * 1024;
+const FORMAT: &str = "fuc-query-index-v2";
+
+struct Identity<'a> {
+    native: &'a str,
+    bundle: String,
+    keyring: String,
+}
+
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    name: &'a str,
+    arch: &'a str,
+    version: &'a str,
+    suite: &'a str,
+    priority: i32,
+    repository: &'a str,
+}
+
+fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
+    body.lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        let row = Row {
+            name: fields.next()?,
+            arch: fields.next()?,
+            version: fields.next()?,
+            suite: fields.next()?,
+            priority: fields
+                .next()
+                .map_or(Some(500), |value| value.parse().ok())?,
+            repository: fields.next().unwrap_or(""),
+        };
+        fields.next().is_none().then_some(row)
+    })
+}
+
+fn decode(document: &str, identity: &Identity<'_>, now: u64) -> Result<usize> {
+    let (header, checksum_body) = document
+        .split_once('\n')
+        .ok_or("missing query index header")?;
+    let (checksum, body) = checksum_body
+        .split_once('\n')
+        .ok_or("missing query index checksum")?;
+    let mut fields = header.split('\t');
+    if fields.next() != Some(FORMAT)
+        || fields.next() != Some(identity.native)
+        || fields.next() != Some(identity.bundle.as_str())
+        || fields.next() != Some(identity.keyring.as_str())
+    {
+        return Err("query index belongs to a different repository snapshot".into());
+    }
+    let latest = fields
+        .next()
+        .ok_or("missing cached Release date")?
+        .parse::<u64>()?;
+    let expiry = fields
+        .next()
+        .ok_or("missing cached Release expiry")?
+        .parse::<u64>()?;
+    if fields.next().is_some() || latest > now.saturating_add(10) || now > expiry {
+        return Err("query index is outside its repository validity window".into());
+    }
+    // The checksum covers both the header (including the cached validity window) and the body.
+    let mut authenticated = String::with_capacity(header.len() + 1 + body.len());
+    authenticated.push_str(header);
+    authenticated.push('\n');
+    authenticated.push_str(body);
+    if sha256_bytes(authenticated.as_bytes())? != checksum {
+        return Err("query index checksum mismatch".into());
+    }
+    Ok(document.len() - body.len())
+}
+
+fn read_index(cache: &Path, identity: &Identity<'_>) -> Result<String> {
+    let path = cache.join(QUERY_FILE);
+    if !fs::metadata(&path)?.is_file() {
+        return Err("query index must be a regular file".into());
+    }
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    let uid = capture(command("id").arg("-u"))?.trim().parse::<u32>()?;
+    if !metadata.is_file()
+        || metadata.len() > MAX_QUERY
+        || metadata.mode() & 0o022 != 0
+        || (metadata.uid() != uid && metadata.uid() != 0)
+    {
+        return Err("query index has an unsupported owner, mode, or size".into());
+    }
+    let mut document = String::new();
+    file.take(MAX_QUERY + 1).read_to_string(&mut document)?;
+    if document.len() as u64 > MAX_QUERY {
+        return Err("query index exceeds the size limit".into());
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let body = decode(&document, identity, now)?;
+    document.drain(..body);
+    Ok(document)
+}
+
+fn save_index(
+    cache: &Path,
+    identity: &Identity<'_>,
+    validity: ScanValidity,
+    body: &str,
+) -> Result<()> {
+    let header = format!(
+        "{FORMAT}\t{}\t{}\t{}\t{}\t{}\n",
+        identity.native,
+        identity.bundle,
+        identity.keyring,
+        validity.latest_release,
+        validity.valid_until
+    );
+    let digest = sha256_bytes(format!("{header}{body}").as_bytes())?;
+    if (header.len() + digest.len() + body.len() + 1) as u64 > MAX_QUERY {
+        return Err("generated query index exceeds the size limit".into());
+    }
+    let scratch = Scratch::new(cache)?;
+    let staged = scratch.path.join(QUERY_FILE);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&staged)?;
+    write!(file, "{header}{digest}\n{body}")?;
+    file.sync_all()?;
+    fs::rename(staged, cache.join(QUERY_FILE))?;
+    Ok(())
+}
+
+fn build_index<'a>(
+    cache: &Path,
+    native: &'a str,
+    configuration: String,
+    policy: &Policy,
+) -> Result<(String, Identity<'a>, ScanValidity)> {
+    let scratch = Scratch::new(&std::env::temp_dir())?;
+    let bundle = repo::snapshot_bundle(cache, &scratch.path.join(INDEX_BUNDLE))?;
+    let identity = Identity {
+        native,
+        bundle,
+        keyring: configuration,
+    };
+    struct Entry {
+        version: String,
+        arch: String,
+        suite: std::sync::Arc<str>,
+        repository: std::sync::Arc<str>,
+        priority: i32,
+    }
+    let mut entries: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+    let validity =
+        repo::visit_indexes(&scratch.path, &scratch.path, native, &mut |text, source| {
+            policy.prepare(text, Some(&source.origin))?;
+            for record in crate::control::package_records(text) {
+                let arch = field(&record, "Architecture")?;
+                if arch != native && arch != "all" {
+                    continue;
+                }
+                let name = field(&record, "Package")?;
+                let version = field(&record, "Version")?;
+                let priority = policy.priority(&record, Some(&source.origin), native)?;
+                let versions = entries.entry(name.to_owned()).or_default();
+                if let Some(other) = versions.iter_mut().find(|other| {
+                    other.arch == arch
+                        && other.version == version
+                        && &other.suite == source.suite
+                        && &other.repository == source.mirror
+                }) {
+                    if priority > other.priority {
+                        other.priority = priority;
+                        other.suite = source.suite.clone();
+                    }
+                } else {
+                    versions.push(Entry {
+                        version: version.to_owned(),
+                        arch: arch.to_owned(),
+                        suite: source.suite.clone(),
+                        repository: source.mirror.clone(),
+                        priority,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+    if query_configuration(native, &Policy::load()?)? != identity.keyring {
+        return Err("repository configuration or pins changed; rerun the command".into());
+    }
+    let mut body = String::new();
+    for (name, mut versions) in entries {
+        versions.sort_by(|a, b| compare(b.priority, &b.version, a.priority, &a.version));
+        for entry in versions {
+            writeln!(
+                &mut body,
+                "{name}\t{}\t{}\t{}\t{}\t{}",
+                entry.arch, entry.version, entry.suite, entry.priority, entry.repository
+            )?;
+        }
+    }
+    Ok((body, identity, validity))
+}
+
+fn query_configuration(native: &str, policy: &Policy) -> Result<String> {
+    let trust = Sources::load(native)?.trust()?;
+    if let Some(pin) = policy.digest() {
+        sha256_bytes(format!("{trust}\n{pin}").as_bytes())
+    } else {
+        Ok(trust)
+    }
+}
+
+fn load(cache: &Path, native: &str, policy: &Policy) -> Result<String> {
+    let identity = Identity {
+        native,
+        bundle: repo::bundle_digest(cache)?,
+        keyring: query_configuration(native, policy)?,
+    };
+    if let Ok(index) = read_index(cache, &identity) {
+        return Ok(index);
+    }
+    let (body, identity, validity) = build_index(cache, native, identity.keyring, policy)?;
+    let _ = save_index(cache, &identity, validity, &body);
+    Ok(body)
+}
+
+pub fn warm(cache: &Path) -> Result<()> {
+    load(cache, &repo::native_arch()?, &Policy::load()?)?;
+    Ok(())
+}
+
+pub fn search(cache: &Path, prefix: &str) -> Result<()> {
+    let body = load(cache, &repo::native_arch()?, &Policy::load()?)?;
+    let mut previous = None;
+    for row in rows(&body)
+        .skip_while(|row| row.name < prefix)
+        .take_while(|row| row.name.starts_with(prefix))
+        .filter(|row| row.priority > 0)
+        .filter(|row| {
+            if previous == Some(row.name) {
+                return false;
+            }
+            previous = Some(row.name);
+            true
+        })
+        .take(100)
+    {
+        println!("{}:{} {} [{}]", row.name, row.arch, row.version, row.suite);
+    }
+    Ok(())
+}
+
+pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
+    let (name, requested_arch) = split_package(target)?;
+    let native = repo::native_arch()?;
+    let status = fs::read_to_string(Path::new("/").join(STATUS_PATH))?;
+    let policy = Policy::load()?;
+    let body = load(cache, &native, &policy)?;
+    let relevant = |arch: &str| {
+        requested_arch.map_or(arch == native || arch == "all", |requested| {
+            arch == requested
+        })
+    };
+    println!("{target}");
+    for record in crate::control::records_named(&status, name) {
+        let arch = field(&record, "Architecture")?;
+        if relevant(arch) && field(&record, "Status")?.ends_with(" ok installed") {
+            println!("Installed: {}", field(&record, "Version")?);
+        }
+    }
+    println!("VERSION\tARCHITECTURE\tPRIORITY\tSUITE\tREPOSITORY");
+    for row in rows(&body)
+        .skip_while(|row| row.name < name)
+        .take_while(|row| row.name == name)
+    {
+        if relevant(row.arch) {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                row.version, row.arch, row.priority, row.suite, row.repository
+            );
+        }
+    }
+    Ok(())
+}
+
+struct Upgrade<'a> {
+    current: Row<'a>,
+    candidate: Row<'a>,
+    state: &'static str,
+}
+
+fn upgrades<'a>(
+    body: &'a str,
+    status: &'a str,
+    native: &str,
+    policy: &Policy,
+) -> Result<Vec<Upgrade<'a>>> {
+    policy.prepare(status, None)?;
+    let mut installed = HashMap::new();
+    let mut foreign = HashSet::new();
+    for record in records(status) {
+        let state = field(&record, "Status")?;
+        let mut parts = state.split_whitespace();
+        let selection = parts.next();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("ok"), Some("not-installed" | "config-files"), None) => continue,
+            (Some("ok"), Some("installed"), None) => {}
+            _ => {
+                return Err(format!(
+                    "dpkg has unfinished work for {}; resolve it before scanning",
+                    field(&record, "Package")?
+                )
+                .into());
+            }
+        }
+        let name = field(&record, "Package")?;
+        let arch = field(&record, "Architecture")?;
+        if arch != native && arch != "all" {
+            foreign.insert(name);
+            continue;
+        }
+        let row = Row {
+            name,
+            arch,
+            version: field(&record, "Version")?,
+            suite: "",
+            priority: policy.priority(&record, None, native)?,
+            repository: "",
+        };
+        if installed
+            .insert(name, (row, selection == Some("hold")))
+            .is_some()
+        {
+            return Err(format!("multiple installed versions occupy {name}:{native}").into());
+        }
+    }
+    for candidate in rows(body) {
+        if let Some((current, _)) = installed.get_mut(candidate.name)
+            && version_cmp(candidate.version, current.version).is_eq()
+        {
+            current.priority = current.priority.max(candidate.priority);
+        }
+    }
+    let mut result = Vec::new();
+    for candidate in rows(body) {
+        let Some(&(current, held)) = installed.get(candidate.name) else {
+            continue;
+        };
+        if candidate.priority <= 0 || candidate.priority < current.priority {
+            continue;
+        }
+        let downgrade = match version_cmp(candidate.version, current.version) {
+            std::cmp::Ordering::Equal => continue,
+            std::cmp::Ordering::Less if candidate.priority < 1000 => continue,
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+        };
+        installed.remove(candidate.name);
+        let state = if held {
+            "hold"
+        } else if foreign.contains(candidate.name) {
+            "co-installed foreign architecture"
+        } else if downgrade {
+            "pinned downgrade"
+        } else {
+            "candidate"
+        };
+        result.push(Upgrade {
+            current,
+            candidate,
+            state,
+        });
+    }
+    Ok(result)
+}
+
+pub fn upgradable(cache: &Path) -> Result<()> {
+    let native = repo::native_arch()?;
+    let status = fs::read_to_string(Path::new("/").join(STATUS_PATH))?;
+    let policy = Policy::load()?;
+    let body = load(cache, &native, &policy)?;
+    let rows = upgrades(&body, &status, &native, &policy)?;
+    if rows.is_empty() {
+        println!("No newer versions for installed packages in the supported indexes.");
+        return Ok(());
+    }
+    println!("PACKAGE\tINSTALLED\tCANDIDATE\tSUITE\tSTATUS");
+    for Upgrade {
+        current,
+        candidate,
+        state,
+    } in rows
+    {
+        println!(
+            "{}:{}\t{}\t{}\t{}\t{state}",
+            current.name, current.arch, current.version, candidate.version, candidate.suite
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expires_and_rejects_corrupted_query_rows() -> Result<()> {
+        let identity = Identity {
+            native: "amd64",
+            bundle: "b".repeat(64),
+            keyring: "k".repeat(64),
+        };
+        let header = format!(
+            "{FORMAT}\tamd64\t{}\t{}\t100\t200\n",
+            identity.bundle, identity.keyring
+        );
+        let body = "jq\tamd64\t1.2\ttrixie\n";
+        let digest = sha256_bytes(format!("{header}{body}").as_bytes())?;
+        let document = format!("{header}{digest}\n{body}");
+        assert_eq!(&document[decode(&document, &identity, 200)?..], body);
+        assert!(decode(&document, &identity, 201).is_err());
+        let edited = document.replace("1.2", "1.3");
+        assert!(decode(&edited, &identity, 150).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scans_only_installed_packages_and_reports_holds() -> Result<()> {
+        let installed = |name, state| {
+            format!(
+                "Package: {name}\nVersion: 1\nArchitecture: amd64\nStatus: {state} ok installed\n\n"
+            )
+        };
+        let status = installed("aa-held", "hold") + &installed("aa-normal", "install");
+        let body = "aa-held\tamd64\t2\ttrixie\naa-normal\tamd64\t3\ttrixie\naa-uninstalled\tamd64\t2\ttrixie\n";
+        let results = upgrades(body, &status, "amd64", &Policy::default())?;
+        let found: Vec<_> = results
+            .iter()
+            .map(|row| (row.current.name, row.candidate.version, row.state))
+            .collect();
+        assert_eq!(
+            found,
+            [("aa-held", "2", "hold"), ("aa-normal", "3", "candidate")]
+        );
+        Ok(())
+    }
+}
