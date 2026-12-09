@@ -13,10 +13,35 @@ const MAX_DECISIONS: usize = 256;
 const MAX_ATTEMPTS: usize = 25_000;
 const REMOVAL_BATCH: PackageId = PackageId::MAX;
 
+/// Deterministic per-machine value in `0..=100` for phased updates.
+///
+/// The repository format asks clients to seed a random number generator with
+/// `source-version-machine-id`; APT uses its own C++ engine. fuc derives the
+/// value from a stable 64-bit hash instead, so the deferred set is stable on
+/// one machine but differs from APT's selection.
+fn bucket(seed: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in seed.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % 101
+}
+
+fn read_machine_id() -> Option<String> {
+    if std::env::var_os("SOURCE_DATE_EPOCH").is_some() {
+        return None;
+    }
+    let machine = std::fs::read_to_string("/etc/machine-id").ok()?;
+    let machine = machine.trim();
+    (!machine.is_empty()).then(|| machine.to_owned())
+}
+
 pub struct Package {
     pub name: String,
     pub arch: String,
     pub version: String,
+    source: String,
     pub archive: Option<Archive>,
     pub priority: i32,
     protected: bool,
@@ -24,6 +49,7 @@ pub struct Package {
     depends: String,
     pre_depends: String,
     recommends: String,
+    phased_percentage: Option<u32>,
     conflicts: String,
     breaks: String,
     replaces: String,
@@ -43,14 +69,24 @@ enum LocalState {
 impl Package {
     fn read(record: &Record<'_>, archive: Option<Archive>, priority: i32) -> Result<Self> {
         let value = |key| record.get(key).copied().unwrap_or_default().to_owned();
+        let name = field(record, "Package")?;
+        let source = record
+            .get("Source")
+            .and_then(|source| source.split_whitespace().next())
+            .unwrap_or(name);
         Ok(Self {
-            name: field(record, "Package")?.to_owned(),
+            name: name.to_owned(),
             arch: field(record, "Architecture")?.to_owned(),
             version: field(record, "Version")?.to_owned(),
+            source: source.to_owned(),
             multi_arch: value("Multi-Arch"),
             depends: value("Depends"),
             pre_depends: value("Pre-Depends"),
             recommends: value("Recommends"),
+            phased_percentage: record
+                .get("Phased-Update-Percentage")
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .filter(|percentage| *percentage <= 100),
             conflicts: value("Conflicts"),
             breaks: value("Breaks"),
             replaces: value("Replaces"),
@@ -129,8 +165,10 @@ pub struct Solver {
     providers: HashMap<String, Vec<Provider>>,
     rules: HashMap<PackageId, Rules>,
     allowed: Vec<bool>,
+    phased: Vec<bool>,
     attempts: usize,
     install_recommends: bool,
+    machine_id: Option<String>,
     system_keep: Option<HashSet<String>>,
     repair_reserved: Option<HashSet<String>>,
 }
@@ -259,8 +297,10 @@ impl Solver {
             providers: HashMap::new(),
             rules: HashMap::new(),
             allowed: Vec::new(),
+            phased: Vec::new(),
             attempts: 0,
             install_recommends: true,
+            machine_id: read_machine_id(),
             system_keep: None,
             repair_reserved: None,
         }
@@ -319,6 +359,11 @@ impl Solver {
     /// the `--no-install-recommends` option.
     pub fn set_recommends(&mut self, enabled: bool) {
         self.install_recommends = enabled;
+    }
+
+    #[cfg(test)]
+    pub fn set_machine_id(&mut self, machine_id: Option<&str>) {
+        self.machine_id = machine_id.map(str::to_owned);
     }
 
     fn add(&mut self, mut package: Package) -> Result<()> {
@@ -477,6 +522,21 @@ impl Solver {
                 compare(right.priority, &right.version, left.priority, &left.version)
             });
         }
+        self.phased = vec![false; self.packages.len()];
+        let Some(machine) = &self.machine_id else {
+            return;
+        };
+        for (id, package) in self.packages.iter().enumerate() {
+            let Some(percentage) = package.phased_percentage else {
+                continue;
+            };
+            // Phasing only defers updates of packages that are already installed.
+            if package.archive.is_none() || self.slots[package.slot].installed.is_none() {
+                continue;
+            }
+            let seed = format!("{}-{}-{}", package.source, package.version, machine);
+            self.phased[id] = bucket(&seed) > u64::from(percentage);
+        }
     }
 
     fn installed_priority(&self, slot: usize) -> i32 {
@@ -614,6 +674,7 @@ impl Solver {
     fn selectable(&self, selection: &Selection, id: PackageId) -> bool {
         let slot = self.packages[id].slot;
         self.allowed[id]
+            && !self.phased[id]
             && selection.selected[slot] != Some(id)
             && selection.reasons[slot].is_none()
             && (self.packages[id].archive.is_none()
@@ -874,6 +935,7 @@ impl Solver {
             .filter(|&id| {
                 let package = &self.packages[id];
                 self.allowed[id]
+                    && (version.is_some() || !self.phased[id])
                     && (version.is_some()
                         || package.archive.is_none()
                         || package.priority >= self.installed_priority(slot))
@@ -1021,6 +1083,17 @@ impl Solver {
             )
             .into());
         }
+        // A phased-out update leaves the installed version in place.
+        let versions: Vec<_> = versions
+            .into_iter()
+            .filter(|&id| !self.phased[id])
+            .collect();
+        if versions.is_empty() {
+            return Ok(Target {
+                slot,
+                versions: vec![installed_id],
+            });
+        }
         Ok(Target { slot, versions })
     }
 
@@ -1127,7 +1200,9 @@ impl Solver {
             if preferred.peek().is_none() {
                 continue;
             }
-            let preferred: Vec<_> = preferred.filter(|&id| self.allowed[id]).collect();
+            let preferred: Vec<_> = preferred
+                .filter(|&id| self.allowed[id] && !self.phased[id])
+                .collect();
             if preferred.is_empty() {
                 kept_back.push(installed);
             } else {
@@ -1617,6 +1692,13 @@ mod tests {
         available(name, version, relations).replace("Architecture: amd64", "Architecture: all")
     }
 
+    fn phased_available(name: &str, version: &str, percentage: u64) -> String {
+        available(name, version, "").replace(
+            "\n\n",
+            &format!("\nPhased-Update-Percentage: {percentage}\n\n"),
+        )
+    }
+
     fn names(solver: &Solver, plan: &Plan) -> Vec<Vec<String>> {
         plan.stages
             .iter()
@@ -1842,6 +1924,100 @@ mod tests {
             })
             .collect();
         assert_eq!(archives, ["aa-missing"]);
+        Ok(())
+    }
+
+    #[test]
+    fn defers_a_phased_update_until_this_machine_is_included() -> Result<()> {
+        let (machine, percentage) = (0..100)
+            .map(|index| format!("0123456789abcdef0123456789abc{index:03}"))
+            .find_map(|machine| {
+                let value = bucket(&format!("aa-live-3-{machine}"));
+                (value > 0).then_some((machine, value))
+            })
+            .expect("a machine id with a non-zero bucket");
+        let status = installed("aa-live", "").replace("Version: 1", "Version: 2");
+        let deferred = percentage - 1;
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(&machine));
+        solver.add_index(
+            &phased_available("aa-live", "3", deferred),
+            "trixie",
+            MIRROR,
+        )?;
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert!(plan.stages.is_empty());
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(&machine));
+        solver.add_index(
+            &phased_available("aa-live", "3", percentage),
+            "trixie",
+            MIRROR,
+        )?;
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert_eq!(names(&solver, &plan), [["aa-live:amd64=3"]]);
+
+        // An explicit version request is not held back by phasing.
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(&machine));
+        solver.add_index(
+            &phased_available("aa-live", "3", deferred),
+            "trixie",
+            MIRROR,
+        )?;
+        let plan = solver.solve("aa-live=3")?;
+        assert_eq!(names(&solver, &plan), [["aa-live:amd64=3"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn installs_a_new_package_even_when_the_version_is_phased() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        solver.set_machine_id(Some("0123456789abcdef"));
+        solver.add_index(&phased_available("aa-new", "1", 0), "trixie", MIRROR)?;
+        let plan = solver.solve("aa-new")?;
+        assert_eq!(names(&solver, &plan), [["aa-new:amd64=1"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn includes_phased_updates_without_a_machine_id() -> Result<()> {
+        let status = installed("aa-live", "").replace("Version: 1", "Version: 2");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(None);
+        solver.add_index(&phased_available("aa-live", "3", 0), "trixie", MIRROR)?;
+        let plan = solver.upgrade(&["aa-live"])?;
+        assert_eq!(names(&solver, &plan), [["aa-live:amd64=3"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn full_upgrade_keeps_back_a_phased_update() -> Result<()> {
+        let (machine, percentage) = (0..100)
+            .map(|index| format!("0123456789abcdef0123456789abc{index:03}"))
+            .find_map(|machine| {
+                let value = bucket(&format!("aa-live-3-{machine}"));
+                (value > 0).then_some((machine, value))
+            })
+            .expect("a machine id with a non-zero bucket");
+        let status = (installed("aa-live", "") + &installed("aa-other", ""))
+            .replace("Version: 1", "Version: 2");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.set_machine_id(Some(&machine));
+        let index =
+            phased_available("aa-live", "3", percentage - 1) + &available("aa-other", "3", "");
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.full_upgrade(HashSet::new(), false)?;
+        assert_eq!(names(&solver, &plan), [["aa-other:amd64=3"]]);
+        assert_eq!(
+            plan.kept_back
+                .iter()
+                .map(|&id| solver.packages[id].label())
+                .collect::<Vec<_>>(),
+            ["aa-live:amd64=2"]
+        );
         Ok(())
     }
 

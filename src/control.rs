@@ -37,6 +37,7 @@ pub fn package_records(text: &str) -> impl Iterator<Item = Record<'_>> {
                     | "Depends"
                     | "Pre-Depends"
                     | "Recommends"
+                    | "Phased-Update-Percentage"
                     | "Conflicts"
                     | "Breaks"
                     | "Replaces"
