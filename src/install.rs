@@ -19,7 +19,7 @@ use crate::{Result, Scratch, capture, command, repo, run, sha256_bytes, sha256_f
 const STATUS: &str = "/var/lib/dpkg/status";
 const PREVIEW_CATALOG: Spec = Spec {
     file: "install-catalog",
-    format: "fuc-install-catalog-1",
+    format: "fuc-install-catalog-2",
     limit: 64 * 1024 * 1024,
 };
 
@@ -79,8 +79,8 @@ fn execute_stages(
                 .iter()
                 .map(|&id| {
                     let package = &solver.packages[id];
-                    if package.arch == "all" {
-                        package.name.clone()
+                    if package.arch.as_ref() == "all" {
+                        package.name.to_string()
                     } else {
                         format!("{}:{}", package.name, package.arch)
                     }
@@ -132,23 +132,23 @@ fn execute_stages(
     let mut expected = installed.clone();
     for &id in &plan.removals {
         let package = &solver.packages[id];
-        let arch = if package.arch == "all" {
-            native
+        let arch = if package.arch.as_ref() == "all" {
+            native.as_str()
         } else {
-            &package.arch
+            package.arch.as_ref()
         };
-        expected.remove(&(package.name.clone(), arch.clone()));
+        expected.remove(&(package.name.to_string(), arch.to_owned()));
     }
     for &id in plan.stages.iter().flatten() {
         let package = &solver.packages[id];
-        let arch = if package.arch == "all" {
-            native
+        let arch = if package.arch.as_ref() == "all" {
+            native.as_str()
         } else {
-            &package.arch
+            package.arch.as_ref()
         };
         expected.insert(
-            (package.name.clone(), arch.to_owned()),
-            package.version.clone(),
+            (package.name.to_string(), arch.to_owned()),
+            package.version.to_string(),
         );
     }
     let current = fs::read_to_string(STATUS)?;
@@ -452,7 +452,7 @@ pub fn index_catalog(
     solver: &mut Solver,
     policy: &Policy,
 ) -> Result<String> {
-    read_catalog(cache, work, native, solver, policy).map(|(hash, _)| hash)
+    read_catalog(cache, work, native, solver, policy, CatalogInput::Snapshot).map(|(hash, _)| hash)
 }
 
 fn preview_catalog(
@@ -463,18 +463,37 @@ fn preview_catalog(
     policy: &Policy,
 ) -> Result<String> {
     let identity = Identity::read(cache, native, policy)?;
-    if let Ok((hash, contents)) = PREVIEW_CATALOG.read(cache, &identity)
-        && solver.restore_catalog(&contents)?
-    {
-        identity.check(cache)?;
-        return Ok(hash);
+    let started = Instant::now();
+    if let Ok((hash, contents)) = PREVIEW_CATALOG.read(cache, &identity) {
+        if profile() {
+            errln!(
+                "Catalog read and validation: {:.3}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        if solver.restore_catalog(contents, profile())? {
+            identity.check(cache)?;
+            return Ok(hash);
+        }
     }
-    let (hash, validity) = read_catalog(cache, work, native, solver, policy)?;
+    let (hash, validity) = read_catalog(cache, work, native, solver, policy, CatalogInput::Stream)?;
     identity.check(cache)?;
-    if let Some(contents) = solver.cached_catalog(PREVIEW_CATALOG.limit) {
-        let _ = PREVIEW_CATALOG.write(cache, &identity, &hash, validity, &contents);
+    let started = Instant::now();
+    if let Some([strings, rows]) = solver.cached_catalog(PREVIEW_CATALOG.limit) {
+        let _ = PREVIEW_CATALOG.write_parts(cache, &identity, &hash, validity, &[&strings, &rows]);
+    }
+    if profile() {
+        errln!(
+            "Catalog encoding and storage: {:.3}s",
+            started.elapsed().as_secs_f64()
+        );
     }
     Ok(hash)
+}
+
+enum CatalogInput {
+    Snapshot,
+    Stream,
 }
 
 fn read_catalog(
@@ -483,28 +502,40 @@ fn read_catalog(
     native: &str,
     solver: &mut Solver,
     policy: &Policy,
+    input: CatalogInput,
 ) -> Result<(String, repo::ScanValidity)> {
     let started = Instant::now();
     let watermark = crate::trust::Watermark::load(cache)?;
-    let hash = repo::snapshot_bundle(cache, &work.join(repo::INDEX_BUNDLE))?;
-    if profile() {
-        errln!(
-            "Repository snapshot: {:.3}s",
-            started.elapsed().as_secs_f64()
-        );
-    }
-    let started = Instant::now();
     let mut parse = std::time::Duration::ZERO;
-    let validity = repo::visit_indexes(work, work, native, &watermark, &mut |text, source| {
+    let mut visit = |text: &str, source: &repo::IndexSource<'_>| {
         let started = Instant::now();
         let result = solver.add_catalog(text, source, policy);
         parse += started.elapsed();
         result
-    })?;
+    };
+    let (hash, validity, scan_started) = match input {
+        CatalogInput::Snapshot => {
+            let hash = repo::snapshot_bundle(cache, &work.join(repo::INDEX_BUNDLE))?;
+            if profile() {
+                errln!(
+                    "Repository snapshot: {:.3}s",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            let scan_started = Instant::now();
+            let validity = repo::visit_indexes(work, work, native, &watermark, &mut visit)?;
+            (hash, validity, scan_started)
+        }
+        CatalogInput::Stream => {
+            let (hash, validity) =
+                repo::visit_indexes_and_digest(cache, work, native, &watermark, &mut visit)?;
+            (hash, validity, started)
+        }
+    };
     if profile() {
         errln!(
-            "Signature checks and decompression: {:.3}s",
-            started.elapsed().saturating_sub(parse).as_secs_f64()
+            "Repository verification: {:.3}s",
+            scan_started.elapsed().saturating_sub(parse).as_secs_f64()
         );
         errln!("Repository catalog parsing: {:.3}s", parse.as_secs_f64());
     }

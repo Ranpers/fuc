@@ -132,14 +132,31 @@ impl Spec {
         validity: ScanValidity,
         body: &[u8],
     ) -> Result<()> {
+        self.write_parts(cache, identity, bundle, validity, &[body])
+    }
+
+    pub fn write_parts(
+        &self,
+        cache: &Path,
+        identity: &Identity<'_>,
+        bundle: &str,
+        validity: ScanValidity,
+        body: &[&[u8]],
+    ) -> Result<()> {
         let header = self.header(identity, bundle, &validity) + "\n";
-        if (header.len() + 65 + body.len()) as u64 > self.limit {
+        let size = header.len() + 65 + body.iter().map(|part| part.len()).sum::<usize>();
+        if size as u64 > self.limit {
             return Err("generated cache exceeds the size limit".into());
         }
-        let checksum = sha256_chunks(&[header.as_bytes(), body])?;
+        let chunks: Vec<_> = std::iter::once(header.as_bytes())
+            .chain(body.iter().copied())
+            .collect();
+        let checksum = sha256_chunks(&chunks)?;
         self.publish(cache, |file| {
             writeln!(file, "{header}{checksum}")?;
-            file.write_all(body)?;
+            for part in body {
+                file.write_all(part)?;
+            }
             Ok(())
         })
     }

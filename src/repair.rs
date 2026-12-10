@@ -552,12 +552,12 @@ fn unpack(
             let Some(package) = &target.download else {
                 continue;
             };
-            if actual.get(&target.key) == Some(&package.version) {
+            if actual.get(&target.key).map(String::as_str) == Some(package.version.as_ref()) {
                 marks.set(&package.name, &package.arch, &native, true);
                 changed = true;
             }
             if result.is_ok() {
-                expected.insert(target.key.clone(), package.version.clone());
+                expected.insert(target.key.clone(), package.version.to_string());
             }
         }
         if changed {
@@ -599,8 +599,8 @@ fn repository_batches(solver: Solver, order: Vec<Vec<usize>>) -> Vec<Vec<Target>
                     let package = packages[id]
                         .take()
                         .expect("each package has one repair batch");
-                    let key = if package.arch == "all" {
-                        package.name.clone()
+                    let key = if package.arch.as_ref() == "all" {
+                        package.name.to_string()
                     } else {
                         format!("{}:{}", package.name, package.arch)
                     };

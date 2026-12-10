@@ -13,6 +13,7 @@ use crate::policy::{Policy, ReleaseOrigin, compare};
 use crate::trust::{self, Watermark};
 use crate::{
     Result, Scratch, capture, command, launch_error, sha256_bytes, sha256_file, sha256_input,
+    sha256_stream,
 };
 
 const RELEASE_MAX: u64 = 1024 * 1024;
@@ -624,18 +625,54 @@ pub fn cache_generation(cache: &Path) -> Result<String> {
     Ok(format!("{bundle}/{watermark}"))
 }
 
-fn read_bundle(
-    cache: &Path,
-    work: &Path,
-    arch: &str,
-    sources: &Sources,
-    watermark: &Watermark,
-    mut visitor: Option<&mut IndexVisitor<'_>>,
-) -> Result<(File, BundleInfo)> {
-    let file = open_bundle(cache)?;
-    let size = file.metadata()?.len();
-    let mut bundle = BufReader::new(file);
-    let mut marker = vec![0; BUNDLE_MAGIC.len()];
+struct BundleInput<'a> {
+    reader: BufReader<File>,
+    digest: Option<&'a mut std::process::ChildStdin>,
+}
+
+impl BundleInput<'_> {
+    fn hash(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if let Some(digest) = self.digest.as_mut() {
+            // A failed write follows a successful file read. It must not cause
+            // Read::read_exact to retry after the file position has advanced.
+            digest.write_all(bytes).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, size: u64) -> Result<()> {
+        if self.digest.is_some() {
+            return Err("cannot seek while hashing the repository bundle".into());
+        }
+        self.reader.seek_relative(i64::try_from(size)?)?;
+        Ok(())
+    }
+}
+
+impl Read for BundleInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.reader.read(buf)?;
+        self.hash(&buf[..len])?;
+        Ok(len)
+    }
+}
+
+enum VerifiedIndex {
+    Raw(Arc<Vec<u8>>),
+    Decompressed(String),
+}
+
+impl VerifiedIndex {
+    fn text(&self) -> Result<&str> {
+        match self {
+            Self::Raw(bytes) => Ok(std::str::from_utf8(bytes)?),
+            Self::Decompressed(text) => Ok(text),
+        }
+    }
+}
+
+fn first_release_size(bundle: &mut impl Read, sources: &Sources) -> Result<Option<[u8; 8]>> {
+    let mut marker = [0; BUNDLE_MAGIC.len()];
     bundle.read_exact(&mut marker)?;
     if marker.as_slice() == BUNDLE_MAGIC {
         let mut layout = [0; 64];
@@ -643,11 +680,34 @@ fn read_bundle(
         if layout.as_slice() != sources.layout()?.as_bytes() {
             return Err("configured repositories changed; run fuc update".into());
         }
+        Ok(None)
     } else if !sources.custom {
-        bundle.rewind()?;
+        let mut size = [0; 8];
+        size[..marker.len()].copy_from_slice(&marker);
+        bundle.read_exact(&mut size[marker.len()..])?;
+        Ok(Some(size))
     } else {
-        return Err("configured repositories changed; run fuc update".into());
+        Err("configured repositories changed; run fuc update".into())
     }
+}
+
+fn read_bundle(
+    cache: &Path,
+    work: &Path,
+    arch: &str,
+    sources: &Sources,
+    watermark: &Watermark,
+    mut visitor: Option<&mut IndexVisitor<'_>>,
+    digest: Option<&mut std::process::ChildStdin>,
+) -> Result<(File, BundleInfo)> {
+    let file = open_bundle(cache)?;
+    let size = file.metadata()?.len();
+    let stamp = digest.as_ref().map(|_| trust::stamp(&file)).transpose()?;
+    let mut bundle = BundleInput {
+        reader: BufReader::new(file),
+        digest,
+    };
+    let mut first_size = first_release_size(&mut bundle, sources)?;
     let mut info = BundleInfo {
         releases: Vec::new(),
         blocks: HashMap::new(),
@@ -660,8 +720,14 @@ fn read_bundle(
     let release_file = work.join("verified-Release");
     let signature_file = work.join("verified-Release.gpg");
     for source in &sources.entries {
-        let mut size = [0; 8];
-        bundle.read_exact(&mut size)?;
+        let size = match first_size.take() {
+            Some(size) => size,
+            None => {
+                let mut size = [0; 8];
+                bundle.read_exact(&mut size)?;
+                size
+            }
+        };
         let size = u64::from_le_bytes(size);
         let signed_size = size & !DETACHED;
         if signed_size == 0 || signed_size > RELEASE_MAX {
@@ -717,31 +783,35 @@ fn read_bundle(
                                     index
                                         .verify(&path)
                                         .and_then(|()| unpack(&path, index))
+                                        .map(VerifiedIndex::Decompressed)
                                         .map_err(|error| error.to_string())
                                 }),
                             )
                         } else {
-                            let offset = bundle.stream_position()?;
+                            let offset = bundle.reader.stream_position()?;
                             let mut bytes = vec![0; usize::try_from(index.size)?];
-                            bundle.read_exact(&mut bytes)?;
-                            (
-                                Some(offset),
-                                scope.spawn(move || {
-                                    let digest =
-                                        sha256_bytes(&bytes).map_err(|error| error.to_string())?;
-                                    if digest != index.hash {
-                                        return Err(format!("SHA-256 mismatch for {}", index.path));
-                                    }
-                                    String::from_utf8(bytes).map_err(|error| error.to_string())
-                                }),
-                            )
+                            // Both hashes use the same buffer. Start the signed
+                            // block check before feeding the ordered bundle hash.
+                            bundle.reader.read_exact(&mut bytes)?;
+                            let bytes = Arc::new(bytes);
+                            let block = bytes.clone();
+                            let job = scope.spawn(move || {
+                                let digest =
+                                    sha256_bytes(&block).map_err(|error| error.to_string())?;
+                                if digest != index.hash {
+                                    return Err(format!("SHA-256 mismatch for {}", index.path));
+                                }
+                                Ok(VerifiedIndex::Raw(block))
+                            });
+                            bundle.hash(&bytes)?;
+                            (Some(offset), job)
                         };
                         jobs.push((component, offset, job));
                     }
                     for (component, bundle_offset, job) in jobs {
-                        let text = job.join().map_err(|_| "repository index worker failed")??;
+                        let index = job.join().map_err(|_| "repository index worker failed")??;
                         visit(
-                            &text,
+                            index.text()?,
                             &IndexSource {
                                 suite: &suite,
                                 mirror: &mirror,
@@ -765,13 +835,13 @@ fn read_bundle(
             }
         } else {
             for (_, index) in &release.indexes {
-                let offset = bundle.stream_position()?;
-                bundle.seek_relative(i64::try_from(index.size)?)?;
+                let offset = bundle.reader.stream_position()?;
+                bundle.skip(index.size)?;
                 info.blocks.insert(index.hash.clone(), (offset, index.size));
             }
         }
     }
-    if bundle.stream_position()? != size || bundle.read(&mut [0])? != 0 {
+    if bundle.reader.stream_position()? != size || bundle.read(&mut [0])? != 0 {
         return Err("repository cache size does not match the signed metadata; run update".into());
     }
     // Comparing metadata byte for byte is only an optimisation for the next
@@ -784,7 +854,13 @@ fn read_bundle(
     if compared > COMPARE_MAX {
         info.releases.clear();
     }
-    Ok((bundle.into_inner(), info))
+    let file = bundle.reader.into_inner();
+    if let Some(stamp) = stamp
+        && (trust::stamp(&file)? != stamp || trust::stamp(&open_bundle(cache)?)? != stamp)
+    {
+        return Err("repository bundle changed during verification; rerun the command".into());
+    }
+    Ok((file, info))
 }
 
 pub fn default_cache() -> Result<PathBuf> {
@@ -819,7 +895,7 @@ pub fn update(cache: &Path) -> Result<()> {
     }
     let mut watermark = Watermark::load(cache)?;
     let previous = if cache.join(INDEX_BUNDLE).exists() {
-        match read_bundle(cache, &work.path, &arch, &sources, &watermark, None) {
+        match read_bundle(cache, &work.path, &arch, &sources, &watermark, None, None) {
             Ok(bundle) => Some(bundle),
             Err(error) => {
                 errln!("Rebuilding the cache from authenticated remote metadata: {error}");
@@ -1516,9 +1592,39 @@ pub fn visit_indexes(
     watermark: &Watermark,
     visitor: &mut IndexVisitor<'_>,
 ) -> Result<ScanValidity> {
+    visit_bundle(cache, work, arch, watermark, visitor, None)
+}
+
+/// Returns a digest of the exact bundle bytes consumed by the authenticated scan.
+pub fn visit_indexes_and_digest(
+    cache: &Path,
+    work: &Path,
+    arch: &str,
+    watermark: &Watermark,
+    visitor: &mut IndexVisitor<'_>,
+) -> Result<(String, ScanValidity)> {
+    sha256_stream(|digest| visit_bundle(cache, work, arch, watermark, visitor, Some(digest)))
+}
+
+fn visit_bundle(
+    cache: &Path,
+    work: &Path,
+    arch: &str,
+    watermark: &Watermark,
+    visitor: &mut IndexVisitor<'_>,
+    digest: Option<&mut std::process::ChildStdin>,
+) -> Result<ScanValidity> {
     let sources = Sources::load(arch)?;
     let trust = sources.trust()?;
-    let (_, info) = read_bundle(cache, work, arch, &sources, watermark, Some(visitor))?;
+    let (_, info) = read_bundle(
+        cache,
+        work,
+        arch,
+        &sources,
+        watermark,
+        Some(visitor),
+        digest,
+    )?;
     if Sources::load(arch)?.trust()? != trust {
         return Err(
             "repository configuration or keys changed during verification; rerun the command"
@@ -1614,6 +1720,36 @@ pub fn download(cache: &Path, target: &str, output_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashes_legacy_prefix_and_shared_index_bytes_in_order() -> Result<()> {
+        let work = Scratch::new(&std::env::temp_dir())?;
+        let path = work.path.join(INDEX_BUNDLE);
+        let prefix = (DETACHED | 42).to_le_bytes();
+        fs::write(&path, [prefix.as_slice(), b"raw", b"tail"].concat())?;
+        let sources = Sources {
+            entries: Vec::new(),
+            custom: false,
+        };
+        let (hash, ()) = sha256_stream(|digest| {
+            let mut bundle = BundleInput {
+                reader: BufReader::new(File::open(&path)?),
+                digest: Some(digest),
+            };
+            assert_eq!(first_release_size(&mut bundle, &sources)?, Some(prefix));
+            assert!(bundle.skip(1).is_err());
+            assert_eq!(bundle.reader.stream_position()?, prefix.len() as u64);
+            let mut raw = [0; 3];
+            bundle.reader.read_exact(&mut raw)?;
+            bundle.hash(&raw)?;
+            let mut tail = Vec::new();
+            bundle.read_to_end(&mut tail)?;
+            assert_eq!(&tail, b"tail");
+            Ok(())
+        })?;
+        assert_eq!(hash, sha256_file(&path)?);
+        Ok(())
+    }
 
     #[test]
     fn applies_ed_style_index_patches() -> Result<()> {

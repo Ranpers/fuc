@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::Result;
 use crate::check::Database;
@@ -19,22 +20,22 @@ const MAX_JOINT_TARGETS: usize = 8;
 const REMOVAL_BATCH: PackageId = PackageId::MAX;
 
 pub struct Package {
-    pub name: String,
-    pub arch: String,
-    pub version: String,
-    source: String,
+    pub name: Arc<str>,
+    pub arch: Arc<str>,
+    pub version: Arc<str>,
+    source: Arc<str>,
     pub archive: Option<Archive>,
     pub priority: i32,
     protected: bool,
-    multi_arch: String,
-    depends: String,
-    pre_depends: String,
-    recommends: String,
+    multi_arch: Arc<str>,
+    depends: Arc<str>,
+    pre_depends: Arc<str>,
+    recommends: Arc<str>,
     phased_percentage: Option<u32>,
-    conflicts: String,
-    breaks: String,
-    replaces: String,
-    provides: String,
+    conflicts: Arc<str>,
+    breaks: Arc<str>,
+    replaces: Arc<str>,
+    provides: Arc<str>,
     held: bool,
     state: LocalState,
     slot: usize,
@@ -49,29 +50,39 @@ enum LocalState {
 
 impl Package {
     fn read(record: &Record<'_>, archive: Option<Archive>, priority: i32) -> Result<Self> {
-        let value = |key| record.get(key).copied().unwrap_or_default().to_owned();
-        let name = field(record, "Package")?;
+        Self::read_shared(record, archive, priority, |text| Arc::from(text))
+    }
+
+    fn read_shared(
+        record: &Record<'_>,
+        archive: Option<Archive>,
+        priority: i32,
+        mut share: impl FnMut(&str) -> Arc<str>,
+    ) -> Result<Self> {
+        let value = |key| record.get(key).copied().unwrap_or_default();
+        let name = share(field(record, "Package")?);
         let source = record
             .get("Source")
             .and_then(|source| source.split_whitespace().next())
-            .unwrap_or(name);
+            .filter(|source| *source != name.as_ref())
+            .map_or_else(|| name.clone(), &mut share);
         Ok(Self {
-            name: name.to_owned(),
-            arch: field(record, "Architecture")?.to_owned(),
-            version: field(record, "Version")?.to_owned(),
-            source: source.to_owned(),
-            multi_arch: value("Multi-Arch"),
-            depends: value("Depends"),
-            pre_depends: value("Pre-Depends"),
-            recommends: value("Recommends"),
+            name,
+            arch: share(field(record, "Architecture")?),
+            version: share(field(record, "Version")?),
+            source,
+            multi_arch: share(value("Multi-Arch")),
+            depends: share(value("Depends")),
+            pre_depends: share(value("Pre-Depends")),
+            recommends: share(value("Recommends")),
             phased_percentage: record
                 .get("Phased-Update-Percentage")
                 .and_then(|value| value.trim().parse::<u32>().ok())
                 .filter(|percentage| *percentage <= 100),
-            conflicts: value("Conflicts"),
-            breaks: value("Breaks"),
-            replaces: value("Replaces"),
-            provides: value("Provides"),
+            conflicts: share(value("Conflicts")),
+            breaks: share(value("Breaks")),
+            replaces: share(value("Replaces")),
+            provides: share(value("Provides")),
             held: record
                 .get("Status")
                 .is_some_and(|status| status.starts_with("hold ")),
@@ -108,7 +119,7 @@ struct Slot {
 
 struct Provider {
     id: PackageId,
-    version: Option<String>,
+    version: Option<Arc<str>>,
 }
 
 fn provided_versions(text: &str) -> impl Iterator<Item = Result<(&str, Option<&str>)>> {
@@ -153,11 +164,11 @@ pub struct Plan {
 }
 
 pub struct Solver {
-    native: String,
+    native: Arc<str>,
     slots: Vec<Slot>,
-    slot_ids: HashMap<(String, String), usize>,
+    slot_ids: HashMap<(Arc<str>, Arc<str>), usize>,
     pub packages: Vec<Package>,
-    providers: HashMap<String, Vec<Provider>>,
+    providers: HashMap<Arc<str>, Vec<Provider>>,
     rules: HashMap<PackageId, Rules>,
     allowed: Vec<bool>,
     phased: Vec<bool>,
@@ -336,7 +347,7 @@ impl Solver {
 
     fn empty(native: &str) -> Self {
         Self {
-            native: native.to_owned(),
+            native: native.into(),
             slots: Vec::new(),
             slot_ids: HashMap::new(),
             packages: Vec::new(),
@@ -426,7 +437,11 @@ impl Solver {
     fn add(&mut self, mut package: Package) -> Result<()> {
         let slot_key = (
             package.name.clone(),
-            self.effective_arch(&package.arch).to_owned(),
+            if package.arch.as_ref() == "all" {
+                self.native.clone()
+            } else {
+                package.arch.clone()
+            },
         );
         let slot_id = *self.slot_ids.entry(slot_key).or_insert_with(|| {
             self.slots.push(Slot::default());
@@ -462,11 +477,11 @@ impl Solver {
         for provide in provided_versions(&package.provides) {
             let (name, version) = provide?;
             self.providers
-                .entry(name.to_owned())
+                .entry(Arc::from(name))
                 .or_default()
                 .push(Provider {
                     id,
-                    version: version.map(str::to_owned),
+                    version: version.map(Arc::from),
                 });
         }
         slot.versions.push(id);
@@ -483,7 +498,7 @@ impl Solver {
     ) -> Result<()> {
         for record in records(text) {
             if matches!(field(&record, "Architecture")?, "all")
-                || field(&record, "Architecture")? == self.native
+                || field(&record, "Architecture")? == self.native.as_ref()
             {
                 self.add(Package::read(
                     &record,
@@ -502,11 +517,24 @@ impl Solver {
         policy: &Policy,
     ) -> Result<()> {
         policy.prepare(text, Some(&source.origin))?;
+        let empty: Arc<str> = "".into();
+        let mut strings = HashSet::<Arc<str>>::new();
+        let mut share = |text: &str| {
+            if text.is_empty() {
+                return empty.clone();
+            }
+            if let Some(shared) = strings.get(text) {
+                return shared.clone();
+            }
+            let shared: Arc<str> = text.into();
+            strings.insert(shared.clone());
+            shared
+        };
         for record in package_records(text) {
             let arch = field(&record, "Architecture")?;
-            if arch == "all" || arch == self.native {
+            if arch == "all" || arch == self.native.as_ref() {
                 let priority = policy.priority(&record, Some(&source.origin), &self.native)?;
-                self.add(Package::read(
+                self.add(Package::read_shared(
                     &record,
                     Some(Archive::from_record(
                         &record,
@@ -514,6 +542,7 @@ impl Solver {
                         source.mirror.clone(),
                     )?),
                     priority,
+                    &mut share,
                 )?)?;
             }
         }
@@ -523,7 +552,7 @@ impl Solver {
     pub fn add_local(&mut self, record: &Record<'_>, archive: Archive) -> Result<PackageId> {
         let package = Package::read(record, Some(archive), 500)?;
         split_package(&package.name)?;
-        if package.arch != self.native && package.arch != "all" {
+        if package.arch != self.native && package.arch.as_ref() != "all" {
             return Err(format!("unsupported local archive architecture: {}", package.arch).into());
         }
         let id = self.packages.len();
@@ -537,9 +566,10 @@ impl Solver {
             .packages
             .iter()
             .filter(|package| {
-                package.archive.is_none() && self.effective_arch(&package.arch) != self.native
+                package.archive.is_none()
+                    && self.effective_arch(&package.arch) != self.native.as_ref()
             })
-            .map(|package| package.name.as_str())
+            .map(|package| package.name.as_ref())
             .collect();
         self.allowed = self
             .packages
@@ -548,11 +578,11 @@ impl Solver {
                 if candidate.archive.is_none() {
                     return candidate.state != LocalState::Unavailable;
                 }
-                if candidate.priority <= 0 || foreign.contains(candidate.name.as_str()) {
+                if candidate.priority <= 0 || foreign.contains(candidate.name.as_ref()) {
                     return false;
                 }
                 if let Some(reserved) = &self.repair_reserved {
-                    return !reserved.contains(&candidate.name);
+                    return !reserved.contains(candidate.name.as_ref());
                 }
                 self.slots[candidate.slot].installed.is_none_or(|id| {
                     let installed = &self.packages[id];
@@ -619,10 +649,12 @@ impl Solver {
                 let package = &self.packages[provider.id];
                 let arch = self.effective_arch(&package.arch);
                 let compatible = match atom.qualifier {
-                    Some("any") => negative || package.multi_arch == "allowed",
-                    Some("native") => arch == self.native,
+                    Some("any") => negative || package.multi_arch.as_ref() == "allowed",
+                    Some("native") => arch == self.native.as_ref(),
                     Some(architecture) => arch == architecture,
-                    None => negative || package.multi_arch == "foreign" || arch == parent_arch,
+                    None => {
+                        negative || package.multi_arch.as_ref() == "foreign" || arch == parent_arch
+                    }
                 };
                 (compatible && atom.accepts(provider.version.as_deref())).then_some(provider.id)
             })
@@ -968,7 +1000,7 @@ impl Solver {
         }
         let (name, arch) = split_package(target)?;
         let arch = arch.unwrap_or(&self.native);
-        let key = (name.to_owned(), self.effective_arch(arch).to_owned());
+        let key = (Arc::from(name), Arc::from(self.effective_arch(arch)));
         let slot = self.slot_ids.get(&key).copied().ok_or_else(|| format!("{target} has no real package in the installed state or supported repository indexes"))?;
         let installed = self.slots[slot].installed;
         let reinstall_only = self.reinstall && installed.is_some() && version.is_none();
@@ -1099,8 +1131,8 @@ impl Solver {
     fn upgrade_target(&self, request: &str) -> Result<Target> {
         let (name, arch) = split_package(request)?;
         let key = (
-            name.to_owned(),
-            self.effective_arch(arch.unwrap_or(&self.native)).to_owned(),
+            Arc::from(name),
+            Arc::from(self.effective_arch(arch.unwrap_or(&self.native))),
         );
         let slot = self
             .slot_ids
@@ -1403,7 +1435,7 @@ impl Solver {
     pub fn installed_version(&self, id: PackageId) -> Option<&str> {
         self.slots[self.packages[id].slot]
             .installed
-            .map(|id| self.packages[id].version.as_str())
+            .map(|id| self.packages[id].version.as_ref())
     }
 
     pub fn install_local(&mut self, id: PackageId) -> Result<Plan> {
@@ -1839,14 +1871,33 @@ mod tests {
             + &available("bb-extra", "1", "");
         let mut original = Solver::new("amd64", &installed)?;
         original.add_index(&index, "trixie", MIRROR)?;
-        let data = original.cached_catalog(4096).expect("cacheable candidates");
+        let data = original
+            .cached_catalog(4096)
+            .expect("cacheable candidates")
+            .concat();
+        assert!(original.cached_catalog((data.len() - 1) as u64).is_none());
         let mut restored = Solver::new("amd64", &installed)?;
-        assert!(!restored.restore_catalog(&data[..data.len() - 1])?);
+        assert!(!restored.restore_catalog(data[..data.len() - 1].to_vec(), false)?);
         assert_eq!(restored.packages.len(), 1);
-        assert!(restored.restore_catalog(&data)?);
+        assert!(restored.restore_catalog(data.clone(), false)?);
+        assert!(Arc::ptr_eq(
+            &restored.packages[1].arch,
+            &restored.packages[3].arch
+        ));
+        assert!(Arc::ptr_eq(
+            &restored.packages[1].version,
+            &restored.packages[2].version
+        ));
+        assert!(Arc::ptr_eq(
+            &restored.packages[1].pre_depends,
+            &restored.packages[2].conflicts
+        ));
         assert_eq!(
-            restored.cached_catalog(4096).as_deref(),
-            Some(data.as_slice())
+            restored
+                .cached_catalog(4096)
+                .expect("cacheable candidates")
+                .concat(),
+            data,
         );
         let from_index = original.solve("aa-live")?;
         let from_cache = restored.solve("aa-live")?;
@@ -1927,7 +1978,7 @@ mod tests {
             .flatten()
             .filter_map(|&id| {
                 let package = &solver.packages[id];
-                package.archive.as_ref().map(|_| package.name.as_str())
+                package.archive.as_ref().map(|_| package.name.as_ref())
             })
             .collect();
         assert_eq!(archives, ["aa-safe"]);
@@ -2083,7 +2134,7 @@ mod tests {
             .flatten()
             .filter_map(|&id| {
                 let package = &solver.packages[id];
-                package.archive.as_ref().map(|_| package.name.as_str())
+                package.archive.as_ref().map(|_| package.name.as_ref())
             })
             .collect();
         assert_eq!(archives, ["aa-missing"]);
@@ -2358,8 +2409,11 @@ mod tests {
             true,
         )?;
         assert!(manual.removals.is_empty());
-        assert_eq!(solver.packages[manual.kept_back[0]].name, "aa-app");
-        assert_eq!(solver.packages[manual.targets[0]].name, "cc-independent");
+        assert_eq!(solver.packages[manual.kept_back[0]].name.as_ref(), "aa-app");
+        assert_eq!(
+            solver.packages[manual.targets[0]].name.as_ref(),
+            "cc-independent"
+        );
         assert_eq!(
             manual.kept_back_reasons[&manual.kept_back[0]],
             "dependency conflict: aa-app:amd64=2 conflicts with or breaks bb-old:all=1"
@@ -2370,21 +2424,27 @@ mod tests {
             &RemovalPolicy::without_kernels(&HashSet::new(), &automatic, "amd64"),
             true,
         )?;
-        assert_eq!(solver.packages[full.removals[0]].name, "bb-old");
+        assert_eq!(solver.packages[full.removals[0]].name.as_ref(), "bb-old");
         assert_eq!(full.targets.len(), 2);
         let safe = solver.full_upgrade(
             &RemovalPolicy::without_kernels(&HashSet::new(), &automatic, "amd64"),
             false,
         )?;
         assert!(safe.removals.is_empty());
-        assert_eq!(solver.packages[safe.kept_back[0]].name, "aa-app");
-        assert_eq!(solver.packages[safe.targets[0]].name, "cc-independent");
+        assert_eq!(solver.packages[safe.kept_back[0]].name.as_ref(), "aa-app");
+        assert_eq!(
+            solver.packages[safe.targets[0]].name.as_ref(),
+            "cc-independent"
+        );
         let protected = solver.full_upgrade(
             &RemovalPolicy::without_kernels(&HashSet::from(["bb-old:all"]), &automatic, "amd64"),
             true,
         )?;
         assert!(protected.removals.is_empty());
-        assert_eq!(solver.packages[protected.kept_back[0]].name, "aa-app");
+        assert_eq!(
+            solver.packages[protected.kept_back[0]].name.as_ref(),
+            "aa-app"
+        );
         Ok(())
     }
 
@@ -2436,7 +2496,7 @@ mod tests {
             true,
         )?;
         assert_eq!(plan.remove_after, 1);
-        assert_eq!(solver.packages[plan.removals[0]].name, "bb-old");
+        assert_eq!(solver.packages[plan.removals[0]].name.as_ref(), "bb-old");
         assert_eq!(
             names(&solver, &plan),
             [vec!["dd-new:amd64=1"], vec!["aa-app:amd64=2"]]
@@ -2511,7 +2571,7 @@ mod tests {
                         Ok(plan) => {
                             assert!(feasible && plan.removals.is_empty());
                             assert!(plan.stages.iter().flatten().any(|&id| {
-                                match solver.packages[id].name.as_str() {
+                                match solver.packages[id].name.as_ref() {
                                     "bb-first" => first >= 2 && blocked & 1 == 0,
                                     "cc-second" => second >= 2 && blocked & 2 == 0,
                                     _ => false,

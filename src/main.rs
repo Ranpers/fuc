@@ -188,8 +188,20 @@ fn sha256_bytes(bytes: &[u8]) -> Result<String> {
 
 fn sha256_chunks(chunks: &[&[u8]]) -> Result<String> {
     use std::io::Write;
-    use std::process::Stdio;
 
+    sha256_stream(|input| {
+        for bytes in chunks {
+            input.write_all(bytes)?;
+        }
+        Ok(())
+    })
+    .map(|(digest, ())| digest)
+}
+
+fn sha256_stream<T>(
+    write: impl FnOnce(&mut std::process::ChildStdin) -> Result<T>,
+) -> Result<(String, T)> {
+    use std::process::Stdio;
     let mut command = command("sha256sum");
     let mut child = command
         .stdin(Stdio::piped())
@@ -197,14 +209,15 @@ fn sha256_chunks(chunks: &[&[u8]]) -> Result<String> {
         .spawn()
         .map_err(|error| launch_error(&command, error))?;
     let mut input = child.stdin.take().ok_or("missing SHA-256 input")?;
-    let write = chunks.iter().try_for_each(|bytes| input.write_all(bytes));
+    let result = write(&mut input);
     drop(input);
-    let output = child.wait_with_output()?;
-    write?;
+    let output = child.wait_with_output();
+    let value = result?;
+    let output = output?;
     if !output.status.success() {
         return Err(format!("sha256sum exited with {}", output.status).into());
     }
-    sha256_output(std::str::from_utf8(&output.stdout)?)
+    Ok((sha256_output(std::str::from_utf8(&output.stdout)?)?, value))
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
