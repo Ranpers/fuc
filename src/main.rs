@@ -80,7 +80,7 @@ Usage: fuc [--cache DIR] [--no-install-recommends] [--phased MODE] COMMAND
   full-upgrade [--no-remove] [--plan-out FILE | --apply]
                                  Plan upgrades that may remove automatic packages
   upgradable                     Scan installed packages for newer versions
-  mark import-apt                Import APT marks into fuc's state
+  mark import-apt                Seed fuc's automatic install marks from APT
   mark auto | manual | hold | unhold PACKAGE...
   mark showauto | showmanual | showhold
   apply FILE                     Validate and apply a saved transaction plan

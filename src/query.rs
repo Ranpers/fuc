@@ -39,9 +39,7 @@ fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
             arch: fields.next()?,
             version: fields.next()?,
             suite: fields.next()?,
-            priority: fields
-                .next()
-                .map_or(Some(500), |value| value.parse().ok())?,
+            priority: fields.next()?.parse().ok()?,
             repository: fields.next()?,
             source: fields.next()?,
             phased: match fields.next()? {

@@ -23,7 +23,7 @@ const INDEX_MAX: u64 = 256 * 1024 * 1024;
 const DIFF_MAX: u64 = 2 * 1024 * 1024;
 const UNPACKED_MAX: u64 = 192 * 1024 * 1024;
 pub const INDEX_BUNDLE: &str = "indexes";
-const BUNDLE_MAGIC: &[u8] = b"FUCIDX\n";
+const BUNDLE_MAGIC: &[u8; 7] = b"FUCIDX\n";
 const DETACHED: u64 = 1 << 63;
 const BUNDLE_MAX: u64 = 4 * 1024 * 1024 * 1024;
 const COMPARE_MAX: usize = 8 * 1024 * 1024;
@@ -603,12 +603,23 @@ fn unavailable(error: impl std::fmt::Display) -> String {
     format!("cannot read repository indexes; run fuc update: {error}")
 }
 
+fn check_bundle_magic(bundle: &mut impl Read) -> Result<()> {
+    let mut marker = [0; BUNDLE_MAGIC.len()];
+    bundle.read_exact(&mut marker).map_err(unavailable)?;
+    if &marker != BUNDLE_MAGIC {
+        return Err(unavailable("unsupported repository cache format").into());
+    }
+    Ok(())
+}
+
 pub fn open_bundle(cache: &Path) -> Result<File> {
     trust::verify_cache(cache)?;
     let path = cache.join(INDEX_BUNDLE);
-    let Some(file) = trust::open_private(&path, BUNDLE_MAX).map_err(unavailable)? else {
+    let Some(mut file) = trust::open_private(&path, BUNDLE_MAX).map_err(unavailable)? else {
         return Err(unavailable(format!("{} is missing", path.display())).into());
     };
+    check_bundle_magic(&mut file)?;
+    file.rewind()?;
     Ok(file)
 }
 
@@ -671,24 +682,14 @@ impl VerifiedIndex {
     }
 }
 
-fn first_release_size(bundle: &mut impl Read, sources: &Sources) -> Result<Option<[u8; 8]>> {
-    let mut marker = [0; BUNDLE_MAGIC.len()];
-    bundle.read_exact(&mut marker)?;
-    if marker.as_slice() == BUNDLE_MAGIC {
-        let mut layout = [0; 64];
-        bundle.read_exact(&mut layout)?;
-        if layout.as_slice() != sources.layout()?.as_bytes() {
-            return Err("configured repositories changed; run fuc update".into());
-        }
-        Ok(None)
-    } else if !sources.custom {
-        let mut size = [0; 8];
-        size[..marker.len()].copy_from_slice(&marker);
-        bundle.read_exact(&mut size[marker.len()..])?;
-        Ok(Some(size))
-    } else {
-        Err("configured repositories changed; run fuc update".into())
+fn read_bundle_header(bundle: &mut impl Read, sources: &Sources) -> Result<()> {
+    check_bundle_magic(bundle)?;
+    let mut layout = [0; 64];
+    bundle.read_exact(&mut layout).map_err(unavailable)?;
+    if layout.as_slice() != sources.layout()?.as_bytes() {
+        return Err("configured repositories changed; run fuc update".into());
     }
+    Ok(())
 }
 
 fn read_bundle(
@@ -707,7 +708,7 @@ fn read_bundle(
         reader: BufReader::new(file),
         digest,
     };
-    let mut first_size = first_release_size(&mut bundle, sources)?;
+    read_bundle_header(&mut bundle, sources)?;
     let mut info = BundleInfo {
         releases: Vec::new(),
         blocks: HashMap::new(),
@@ -720,14 +721,8 @@ fn read_bundle(
     let release_file = work.join("verified-Release");
     let signature_file = work.join("verified-Release.gpg");
     for source in &sources.entries {
-        let size = match first_size.take() {
-            Some(size) => size,
-            None => {
-                let mut size = [0; 8];
-                bundle.read_exact(&mut size)?;
-                size
-            }
-        };
+        let mut size = [0; 8];
+        bundle.read_exact(&mut size)?;
         let size = u64::from_le_bytes(size);
         let signed_size = size & !DETACHED;
         if signed_size == 0 || signed_size > RELEASE_MAX {
@@ -1082,10 +1077,8 @@ pub fn update(cache: &Path) -> Result<()> {
         .create_new(true)
         .mode(0o644)
         .open(&staged)?;
-    if sources.custom {
-        bundle.write_all(BUNDLE_MAGIC)?;
-        bundle.write_all(sources.layout()?.as_bytes())?;
-    }
+    bundle.write_all(BUNDLE_MAGIC)?;
+    bundle.write_all(sources.layout()?.as_bytes())?;
     let mut cursor = 0;
     for (((release, release_bytes, signature), source), count) in
         fetched.into_iter().zip(&sources.entries).zip(&counts)
@@ -1722,23 +1715,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hashes_legacy_prefix_and_shared_index_bytes_in_order() -> Result<()> {
+    fn hashes_bundle_header_and_shared_index_bytes_in_order() -> Result<()> {
         let work = Scratch::new(&std::env::temp_dir())?;
         let path = work.path.join(INDEX_BUNDLE);
         let prefix = (DETACHED | 42).to_le_bytes();
-        fs::write(&path, [prefix.as_slice(), b"raw", b"tail"].concat())?;
         let sources = Sources {
             entries: Vec::new(),
             custom: false,
         };
+        let layout = sources.layout()?;
+        let header = [BUNDLE_MAGIC.as_slice(), layout.as_bytes()].concat();
+        fs::write(
+            &path,
+            [header.as_slice(), &prefix, b"raw", b"tail"].concat(),
+        )?;
         let (hash, ()) = sha256_stream(|digest| {
             let mut bundle = BundleInput {
-                reader: BufReader::new(File::open(&path)?),
+                reader: BufReader::new(open_bundle(&work.path)?),
                 digest: Some(digest),
             };
-            assert_eq!(first_release_size(&mut bundle, &sources)?, Some(prefix));
+            read_bundle_header(&mut bundle, &sources)?;
+            let mut size = [0; 8];
+            bundle.read_exact(&mut size)?;
+            assert_eq!(size, prefix);
             assert!(bundle.skip(1).is_err());
-            assert_eq!(bundle.reader.stream_position()?, prefix.len() as u64);
+            assert_eq!(
+                bundle.reader.stream_position()?,
+                (header.len() + size.len()) as u64
+            );
             let mut raw = [0; 3];
             bundle.reader.read_exact(&mut raw)?;
             bundle.hash(&raw)?;
@@ -1748,6 +1752,25 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(hash, sha256_file(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_headerless_bundles_before_hashing_or_copying() -> Result<()> {
+        let scratch = Scratch::new(&std::env::temp_dir())?;
+        fs::write(scratch.path.join(INDEX_BUNDLE), 4096_u64.to_le_bytes())?;
+        let destination = scratch.path.join("snapshot");
+        for error in [
+            bundle_digest(&scratch.path).expect_err("header is required"),
+            snapshot_bundle(&scratch.path, &destination).expect_err("header is required"),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported repository cache format")
+            );
+        }
+        assert!(!destination.exists());
         Ok(())
     }
 

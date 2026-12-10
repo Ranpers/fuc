@@ -447,18 +447,11 @@ fn is_auto(package: &Package<'_>, automatic: &HashSet<&str>, native: &str) -> bo
 }
 
 pub fn keep_policy(root: &Path) -> Result<String> {
-    let mut policy = String::new();
-    for path in ["etc/fuc/keep", "etc/debgraph/keep"] {
-        match fs::read_to_string(root.join(path)) {
-            Ok(text) => {
-                policy.push_str(&text);
-                policy.push('\n');
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    match fs::read_to_string(root.join("etc/fuc/keep")) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.into()),
     }
-    Ok(policy)
 }
 
 pub fn dpkg(root: &Path) -> std::process::Command {
@@ -1072,15 +1065,16 @@ mod tests {
         assert!(remove(&["fuc-fixture-first"], false, false, Action::Preview, &root).is_err());
 
         run(dpkg(&root).arg("--install").arg(second))?;
-        for path in ["etc/fuc", "etc/debgraph"] {
-            fs::create_dir_all(root.join(path))?;
-            let keep = root.join(path).join("keep");
-            fs::write(&keep, "fuc-fixture-first # protection survives the rename")?;
-            let error = remove(&["fuc-fixture-first"], false, false, Action::Preview, &root)
-                .expect_err("protected package cannot be removed");
-            assert!(error.to_string().contains("listed in the keep policy"));
-            fs::remove_file(keep)?;
-        }
+        fs::create_dir_all(root.join("etc/fuc"))?;
+        let keep = root.join("etc/fuc/keep");
+        fs::write(&keep, "fuc-fixture-first # protect this package")?;
+        let error = remove(&["fuc-fixture-first"], false, false, Action::Preview, &root)
+            .expect_err("protected package cannot be removed");
+        assert!(error.to_string().contains("listed in the keep policy"));
+        fs::remove_file(keep)?;
+
+        fs::create_dir_all(root.join("etc/debgraph"))?;
+        fs::write(root.join("etc/debgraph/keep"), "fuc-fixture-first\n")?;
         remove(&["fuc-fixture-first"], false, false, Action::Preview, &root)?;
         assert!(
             Graph::read(&fs::read_to_string(database.join("status"))?, "amd64")?

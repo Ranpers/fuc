@@ -189,7 +189,7 @@ mod tests {
             limit: 4096,
         };
         let raw = cache.path.join(repo::INDEX_BUNDLE);
-        fs::write(&raw, b"original index")?;
+        fs::write(&raw, b"FUCIDX\noriginal index")?;
         let mut identity = Identity {
             native: "amd64",
             generation: repo::cache_generation(&cache.path)?,
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(digest, expected);
         assert_eq!(&contents[offset..], body);
         assert!(spec.decode(&contents, &identity, 201).is_err());
-        fs::write(&raw, b"modified index")?;
+        fs::write(&raw, b"FUCIDX\nmodified index")?;
         let updated = repo::cache_generation(&cache.path)?;
         let old = std::mem::replace(&mut identity.generation, updated);
         assert!(spec.decode(&contents, &identity, 150).is_err());

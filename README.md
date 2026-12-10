@@ -11,6 +11,8 @@ cargo build --release --locked
 sudo install -m 0755 target/release/fuc /usr/local/bin/fuc
 ```
 
+To carry over automatic install marks from APT, run `sudo fuc mark import-apt` before your first package transaction with fuc.
+
 Refresh the package index and try an install preview.
 
 ```sh
@@ -155,9 +157,11 @@ Pins can match versions, source versions, repository hostnames, or signed releas
 
 Run `fuc policy PACKAGE` to see available versions and their priorities. Higher priorities win, with the newer version preferred when priorities are equal. Negative priorities exclude a candidate. A priority of 1000 or higher can permit a downgrade.
 
-## Carry over APT install marks
+## Manage install marks
 
-On an existing Debian system, run `sudo fuc mark import-apt` to seed fuc's automatic install marks from APT. Repeat imports leave the existing fuc state intact. Use `fuc mark showauto`, `showmanual`, and `showhold` to inspect the result. Holds are shared through dpkg.
+fuc stores automatic install marks in `/var/lib/fuc/auto-installed`. Installed packages without an automatic mark are treated as manual. On a fresh setup, `sudo fuc mark import-apt` seeds fuc's marks from APT. Running it again leaves the existing fuc state intact.
+
+Use `sudo fuc mark auto PACKAGE` or `sudo fuc mark manual PACKAGE` to change an install mark. `fuc mark showauto`, `fuc mark showmanual`, and `fuc mark showhold` list the current marks and dpkg holds.
 
 ## Scope and development
 

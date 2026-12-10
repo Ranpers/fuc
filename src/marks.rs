@@ -11,7 +11,7 @@ use crate::transaction::{FrontendLock, status_versions};
 use crate::{Result, Scratch, capture, root_required};
 
 const STORE: &str = "var/lib/fuc/auto-installed";
-const LEGACY: &str = "var/lib/apt/extended_states";
+const APT_MARKS: &str = "var/lib/apt/extended_states";
 const FORMAT: &str = "fuc-auto-installed";
 
 #[derive(Default)]
@@ -27,15 +27,14 @@ impl Marks {
     pub fn read(root: &Path, native: &str, status: &str) -> Result<Self> {
         let mut marks = match fs::read_to_string(root.join(STORE)) {
             Ok(text) => Self::parse(&text, native)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                match fs::read_to_string(root.join(LEGACY)) {
-                    Ok(text) => Self::legacy(&text, native)?,
-                    Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error.into()),
         };
+        marks.retain_present(native, status);
+        Ok(marks)
+    }
+
+    fn retain_present(&mut self, native: &str, status: &str) {
         // An interrupted unpack or configuration must not lose an automatic mark.
         let present: BTreeSet<_> = records(status)
             .filter_map(|record| {
@@ -49,8 +48,7 @@ impl Marks {
                 ))
             })
             .collect();
-        marks.automatic.retain(|key| present.contains(key));
-        Ok(marks)
+        self.automatic.retain(|key| present.contains(key));
     }
 
     fn parse(text: &str, native: &str) -> Result<Self> {
@@ -63,38 +61,6 @@ impl Marks {
             let (name, arch) = split_package(line)?;
             let arch = arch.ok_or("architecture missing in fuc package-mark file")?;
             marks.set(name, arch, native, true);
-        }
-        Ok(marks)
-    }
-
-    fn legacy(text: &str, native: &str) -> Result<Self> {
-        let mut marks = Self::default();
-        for record in records(text) {
-            let Some(value) = record.get("Auto-Installed") else {
-                continue;
-            };
-            let name = field(&record, "Package")?;
-            let (name, qualifier) = split_package(name)?;
-            let arch = record
-                .get("Architecture")
-                .copied()
-                .or(qualifier)
-                .unwrap_or(native);
-            // A legacy architecture-neutral record applies to the native package.
-            let arch = if arch == "any" { native } else { arch };
-            if !architecture(arch) {
-                return Err(format!(
-                    "invalid architecture in the APT installation mark for {name}"
-                )
-                .into());
-            }
-            match *value {
-                "1" => marks.set(name, arch, native, true),
-                "0" => marks.set(name, arch, native, false),
-                _ => {
-                    return Err(format!("invalid APT installation mark for {name}: {value}").into());
-                }
-            }
         }
         Ok(marks)
     }
@@ -139,6 +105,53 @@ impl Marks {
         File::open(directory)?.sync_all()?;
         Ok(())
     }
+}
+
+fn import_apt(root: &Path, native: &str, status: &str) -> Result<()> {
+    let destination = root.join(STORE);
+    if destination.try_exists()? {
+        outln!("Existing fuc package marks: {}", destination.display())?;
+        return Ok(());
+    }
+
+    let input = match fs::read_to_string(root.join(APT_MARKS)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err("APT package-mark file was not found".into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut marks = Marks::default();
+    for record in records(&input) {
+        let Some(value) = record.get("Auto-Installed") else {
+            continue;
+        };
+        let (name, qualifier) = split_package(field(&record, "Package")?)?;
+        let arch = record
+            .get("Architecture")
+            .copied()
+            .or(qualifier)
+            .unwrap_or(native);
+        let arch = if arch == "any" { native } else { arch };
+        if !architecture(arch) {
+            return Err(
+                format!("invalid architecture in the APT installation mark for {name}").into(),
+            );
+        }
+        match *value {
+            "1" => marks.set(name, arch, native, true),
+            "0" => marks.set(name, arch, native, false),
+            _ => return Err(format!("invalid APT installation mark for {name}: {value}").into()),
+        }
+    }
+    marks.retain_present(native, status);
+    marks.write(root)?;
+    outln!(
+        "Imported {} automatic package marks into {}",
+        marks.automatic.len(),
+        destination.display()
+    )?;
+    Ok(())
 }
 
 fn display_name(name: &str, arch: &str, native: &str) -> String {
@@ -188,6 +201,9 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
     let native = capture(dpkg(root).arg("--print-architecture"))?
         .trim()
         .to_owned();
+    if mode == "import-apt" {
+        return import_apt(root, &native, &status);
+    }
     let mut marks = Marks::read(root, &native, &status)?;
     let installed = status_versions(&status, &native)?;
     match mode {
@@ -226,22 +242,6 @@ pub fn dispatch(mode: &str, requests: &[&str], root: &Path) -> Result<()> {
             }
             for name in names {
                 outln!("{name}")?;
-            }
-        }
-        "import-apt" => {
-            let path = root.join(STORE);
-            if path.try_exists()? {
-                outln!("Existing fuc package marks: {}", path.display())?;
-            } else {
-                if !root.join(LEGACY).try_exists()? {
-                    return Err("APT package-mark file was not found; fuc treats unmarked packages as manual".into());
-                }
-                marks.write(root)?;
-                outln!(
-                    "Imported {} automatic package marks into {}",
-                    marks.automatic.len(),
-                    path.display()
-                )?;
             }
         }
         "auto" | "manual" | "hold" | "unhold" => {
@@ -297,25 +297,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn imports_native_and_foreign_marks_and_uses_independent_state() -> Result<()> {
+    fn imports_apt_marks_only_on_request() -> Result<()> {
         let work = Scratch::new(&std::env::temp_dir())?;
         let root = &work.path;
-        let apt = root.join("var/lib/apt");
-        fs::create_dir_all(&apt)?;
+        fs::create_dir_all(root.join("var/lib/apt"))?;
         fs::write(
-            root.join(LEGACY),
+            root.join(APT_MARKS),
             "Package: aa-all\nArchitecture: amd64\nAuto-Installed: 1\n\nPackage: aa-foreign\nArchitecture: i386\nAuto-Installed: 1\n\nPackage: aa-gone\nArchitecture: amd64\nAuto-Installed: 1\n",
         )?;
+        fs::create_dir_all(root.join("var/lib/fuc"))?;
+        fs::write(
+            root.join("var/lib/fuc/auto-installed-v1"),
+            "fuc-auto-installed-v1\naa-foreign:i386\n",
+        )?;
         let status = "Package: aa-all\nArchitecture: all\nStatus: install ok installed\nVersion: 1\n\nPackage: aa-foreign\nArchitecture: i386\nStatus: install ok installed\nVersion: 1\n";
+        assert!(
+            Marks::read(root, "amd64", status)?
+                .canonical("amd64")
+                .is_empty()
+        );
+        assert!(!root.join(STORE).exists());
+
+        import_apt(root, "amd64", status)?;
         let mut marks = Marks::read(root, "amd64", status)?;
         assert_eq!(marks.canonical("amd64"), "aa-all\naa-foreign:i386");
         marks.set("aa-all", "all", "amd64", false);
         marks.write(root)?;
-        fs::remove_file(root.join(LEGACY))?;
+        import_apt(root, "amd64", status)?;
         assert_eq!(
             Marks::read(root, "amd64", status)?.canonical("amd64"),
             "aa-foreign:i386"
         );
+        fs::write(root.join(STORE), "fuc-auto-installed-v1\naa-all:amd64\n")?;
+        assert!(Marks::read(root, "amd64", status).is_err());
         Ok(())
     }
 
