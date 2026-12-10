@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::config::Sources;
 use crate::control::{records, version_cmp};
+use crate::derived::{Identity, Spec};
 use crate::install_plan::{self, Binding, Request, SavedPlan};
 use crate::marks::Marks;
 use crate::plan_file::{self, Action, Journal, Operation, PlanFile};
@@ -15,6 +16,11 @@ use crate::transaction::{FrontendLock, status_versions};
 use crate::{Result, Scratch, capture, command, repo, run, sha256_bytes, sha256_file};
 
 const STATUS: &str = "/var/lib/dpkg/status";
+const PREVIEW_CATALOG: Spec = Spec {
+    file: "install-catalog",
+    format: "fuc-install-catalog-1",
+    limit: 64 * 1024 * 1024,
+};
 
 struct Installation {
     solver: Solver,
@@ -195,6 +201,7 @@ impl Installation {
         request: &Request<'_>,
         work: &Path,
         saved: Option<&SavedPlan<'_>>,
+        preview: bool,
     ) -> Result<Self> {
         request.check()?;
         let started = Instant::now();
@@ -251,7 +258,11 @@ impl Installation {
                 }
             }
             Request::Install { .. } | Request::Upgrade { .. } | Request::FullUpgrade { .. } => {
-                binding.indexes_sha256 = index_catalog(cache, work, &native, &mut solver, &policy)?;
+                binding.indexes_sha256 = if preview {
+                    preview_catalog(cache, work, &native, &mut solver, &policy)?
+                } else {
+                    index_catalog(cache, work, &native, &mut solver, &policy)?
+                };
                 if let Some(saved) = saved {
                     saved.binding.check(&binding, operation)?;
                 }
@@ -266,9 +277,11 @@ impl Installation {
                     Request::Install { packages, .. } => solver.solve_many(packages)?,
                     Request::Upgrade { packages, .. } => solver.upgrade(packages)?,
                     Request::FullUpgrade { allow_remove, .. } => solver.full_upgrade(
-                        keep_entries(keep.as_deref().unwrap_or_default())?
-                            .into_iter()
-                            .map(str::to_owned)
+                        &keep_entries(keep.as_deref().unwrap_or_default())?,
+                        &automatic
+                            .as_deref()
+                            .unwrap_or_default()
+                            .split_whitespace()
                             .collect(),
                         *allow_remove,
                     )?,
@@ -422,6 +435,38 @@ pub fn index_catalog(
     solver: &mut Solver,
     policy: &Policy,
 ) -> Result<String> {
+    read_catalog(cache, work, native, solver, policy).map(|(hash, _)| hash)
+}
+
+fn preview_catalog(
+    cache: &Path,
+    work: &Path,
+    native: &str,
+    solver: &mut Solver,
+    policy: &Policy,
+) -> Result<String> {
+    let identity = Identity::read(cache, native, policy)?;
+    if let Ok((hash, contents)) = PREVIEW_CATALOG.read(cache, &identity)
+        && solver.restore_catalog(&contents)?
+    {
+        identity.check(cache)?;
+        return Ok(hash);
+    }
+    let (hash, validity) = read_catalog(cache, work, native, solver, policy)?;
+    identity.check(cache)?;
+    if let Some(contents) = solver.cached_catalog(PREVIEW_CATALOG.limit) {
+        let _ = PREVIEW_CATALOG.write(cache, &identity, &hash, validity, &contents);
+    }
+    Ok(hash)
+}
+
+fn read_catalog(
+    cache: &Path,
+    work: &Path,
+    native: &str,
+    solver: &mut Solver,
+    policy: &Policy,
+) -> Result<(String, repo::ScanValidity)> {
     let started = Instant::now();
     let watermark = crate::trust::Watermark::load(cache)?;
     let hash = repo::snapshot_bundle(cache, &work.join(repo::INDEX_BUNDLE))?;
@@ -433,7 +478,7 @@ pub fn index_catalog(
     }
     let started = Instant::now();
     let mut parse = std::time::Duration::ZERO;
-    repo::visit_indexes(work, work, native, &watermark, &mut |text, source| {
+    let validity = repo::visit_indexes(work, work, native, &watermark, &mut |text, source| {
         let started = Instant::now();
         let result = solver.add_catalog(text, source, policy);
         parse += started.elapsed();
@@ -446,7 +491,7 @@ pub fn index_catalog(
         );
         errln!("Repository catalog parsing: {:.3}s", parse.as_secs_f64());
     }
-    Ok(hash)
+    Ok((hash, validity))
 }
 
 fn profile() -> bool {
@@ -562,7 +607,9 @@ pub fn full_upgrade(
 
 fn run_transaction(cache: &Path, request: &Request<'_>, action: Action<'_>) -> Result<()> {
     let scratch = Scratch::new(&std::env::temp_dir())?;
-    let installation = Installation::prepare(cache, request, &scratch.path, None)?;
+    // Plans that reach dpkg are always rebuilt from the signed indexes.
+    let preview = !matches!(action, Action::Apply);
+    let installation = Installation::prepare(cache, request, &scratch.path, None, preview)?;
     installation.print()?;
     let name = if request.operation() == Operation::LocalInstall {
         "install"
@@ -585,7 +632,8 @@ fn run_transaction(cache: &Path, request: &Request<'_>, action: Action<'_>) -> R
 pub fn apply(cache: &Path, file: &PlanFile) -> Result<()> {
     let saved = SavedPlan::parse(file)?;
     let scratch = Scratch::new(&std::env::temp_dir())?;
-    let installation = Installation::prepare(cache, &saved.request, &scratch.path, Some(&saved))?;
+    let installation =
+        Installation::prepare(cache, &saved.request, &scratch.path, Some(&saved), false)?;
     installation.print()?;
     installation.execute(cache, &scratch.path)
 }

@@ -1,30 +1,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::Sources;
 use crate::control::{arch_matches, field, records, split_package, version_cmp};
+use crate::derived::{Identity, Spec};
 use crate::policy::{Policy, compare};
 use crate::repo::{self, INDEX_BUNDLE, ScanValidity};
 use crate::system::STATUS_PATH;
-use crate::{Result, Scratch, capture, command, sha256_bytes};
+use crate::{Result, Scratch};
 
-const QUERY_FILE: &str = "query-index";
-const MAX_QUERY: u64 = 32 * 1024 * 1024;
-const FORMAT: &str = "fuc-query-index";
-/// Column names of a query row, checked as a schema so an index written by an
-/// incompatible fuc is rebuilt instead of being misread.
-const COLUMNS: &str = "name,arch,version,suite,priority,repository,source,phased,synopsis";
-
-struct Identity<'a> {
-    native: &'a str,
-    bundle: String,
-    keyring: String,
-}
+const QUERY_INDEX: Spec = Spec {
+    file: "query-index",
+    format: "fuc-query-index-2",
+    limit: 32 * 1024 * 1024,
+};
 
 #[derive(Clone, Copy)]
 struct Row<'a> {
@@ -62,119 +52,14 @@ fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
     })
 }
 
-fn decode(document: &str, identity: &Identity<'_>, now: u64) -> Result<usize> {
-    let (header, checksum_body) = document
-        .split_once('\n')
-        .ok_or("missing query index header")?;
-    let (checksum, body) = checksum_body
-        .split_once('\n')
-        .ok_or("missing query index checksum")?;
-    let mut fields = header.split('\t');
-    if fields.next() != Some(FORMAT) {
-        return Err("query index has an unknown format".into());
-    }
-    if fields.next() != Some(COLUMNS) {
-        return Err("query index was written by an incompatible fuc; run update".into());
-    }
-    if fields.next() != Some(identity.native)
-        || fields.next() != Some(identity.bundle.as_str())
-        || fields.next() != Some(identity.keyring.as_str())
-    {
-        return Err("query index belongs to a different repository snapshot".into());
-    }
-    let latest = fields
-        .next()
-        .ok_or("missing cached Release date")?
-        .parse::<u64>()?;
-    let expiry = fields
-        .next()
-        .ok_or("missing cached Release expiry")?
-        .parse::<u64>()?;
-    if fields.next().is_some() || latest > now.saturating_add(10) || now > expiry {
-        return Err("query index is outside its repository validity window".into());
-    }
-    // The checksum covers both the header (including the cached validity window) and the body.
-    let mut authenticated = String::with_capacity(header.len() + 1 + body.len());
-    authenticated.push_str(header);
-    authenticated.push('\n');
-    authenticated.push_str(body);
-    if sha256_bytes(authenticated.as_bytes())? != checksum {
-        return Err("query index checksum mismatch".into());
-    }
-    Ok(document.len() - body.len())
-}
-
-fn read_index(cache: &Path, identity: &Identity<'_>) -> Result<String> {
-    let path = cache.join(QUERY_FILE);
-    if !fs::metadata(&path)?.is_file() {
-        return Err("query index must be a regular file".into());
-    }
-    let file = File::open(path)?;
-    let metadata = file.metadata()?;
-    let uid = capture(command("id").arg("-u"))?.trim().parse::<u32>()?;
-    if !metadata.is_file()
-        || metadata.len() > MAX_QUERY
-        || metadata.mode() & 0o022 != 0
-        || (metadata.uid() != uid && metadata.uid() != 0)
-    {
-        return Err("query index has an unsupported owner, mode, or size".into());
-    }
-    let mut document = String::new();
-    file.take(MAX_QUERY + 1).read_to_string(&mut document)?;
-    if document.len() as u64 > MAX_QUERY {
-        return Err("query index exceeds the size limit".into());
-    }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let body = decode(&document, identity, now)?;
-    document.drain(..body);
-    Ok(document)
-}
-
-fn save_index(
+fn build_index(
     cache: &Path,
-    identity: &Identity<'_>,
-    validity: ScanValidity,
-    body: &str,
-) -> Result<()> {
-    let header = format!(
-        "{FORMAT}\t{COLUMNS}\t{}\t{}\t{}\t{}\t{}\n",
-        identity.native,
-        identity.bundle,
-        identity.keyring,
-        validity.latest_release,
-        validity.valid_until
-    );
-    let digest = sha256_bytes(format!("{header}{body}").as_bytes())?;
-    if (header.len() + digest.len() + body.len() + 1) as u64 > MAX_QUERY {
-        return Err("generated query index exceeds the size limit".into());
-    }
-    let scratch = Scratch::new(cache)?;
-    let staged = scratch.path.join(QUERY_FILE);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&staged)?;
-    write!(file, "{header}{digest}\n{body}")?;
-    file.sync_all()?;
-    fs::rename(staged, cache.join(QUERY_FILE))?;
-    Ok(())
-}
-
-fn build_index<'a>(
-    cache: &Path,
-    native: &'a str,
-    configuration: String,
+    native: &str,
     policy: &Policy,
-) -> Result<(String, Identity<'a>, ScanValidity)> {
+) -> Result<(String, String, ScanValidity)> {
     let watermark = crate::trust::Watermark::load(cache)?;
     let scratch = Scratch::new(&std::env::temp_dir())?;
     let bundle = repo::snapshot_bundle(cache, &scratch.path.join(INDEX_BUNDLE))?;
-    let identity = Identity {
-        native,
-        bundle,
-        keyring: configuration,
-    };
     struct Entry {
         version: String,
         arch: String,
@@ -239,9 +124,6 @@ fn build_index<'a>(
             Ok(())
         },
     )?;
-    if query_configuration(native, &Policy::load()?)? != identity.keyring {
-        return Err("repository configuration or pins changed; rerun the command".into());
-    }
     let mut body = String::new();
     for (name, mut versions) in entries {
         versions.sort_by(|a, b| compare(b.priority, &b.version, a.priority, &a.version));
@@ -262,29 +144,20 @@ fn build_index<'a>(
             )?;
         }
     }
-    Ok((body, identity, validity))
-}
-
-fn query_configuration(native: &str, policy: &Policy) -> Result<String> {
-    let trust = Sources::load(native)?.trust()?;
-    if let Some(pin) = policy.digest() {
-        sha256_bytes(format!("{trust}\n{pin}").as_bytes())
-    } else {
-        Ok(trust)
-    }
+    Ok((body, bundle, validity))
 }
 
 fn load(cache: &Path, native: &str, policy: &Policy) -> Result<String> {
-    let identity = Identity {
-        native,
-        bundle: repo::bundle_digest(cache)?,
-        keyring: query_configuration(native, policy)?,
-    };
-    if let Ok(index) = read_index(cache, &identity) {
+    let identity = Identity::read(cache, native, policy)?;
+    if let Ok((_, bytes)) = QUERY_INDEX.read(cache, &identity)
+        && let Ok(index) = String::from_utf8(bytes)
+    {
+        identity.check(cache)?;
         return Ok(index);
     }
-    let (body, identity, validity) = build_index(cache, native, identity.keyring, policy)?;
-    let _ = save_index(cache, &identity, validity, &body);
+    let (body, bundle, validity) = build_index(cache, native, policy)?;
+    identity.check(cache)?;
+    let _ = QUERY_INDEX.write(cache, &identity, &bundle, validity, body.as_bytes());
     Ok(body)
 }
 
@@ -748,27 +621,6 @@ pub fn upgradable(cache: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn expires_and_rejects_corrupted_query_rows() -> Result<()> {
-        let identity = Identity {
-            native: "amd64",
-            bundle: "b".repeat(64),
-            keyring: "k".repeat(64),
-        };
-        let header = format!(
-            "{FORMAT}\t{COLUMNS}\tamd64\t{}\t{}\t100\t200\n",
-            identity.bundle, identity.keyring
-        );
-        let body = "jq\tamd64\t1.2\ttrixie\t500\trepo\tjq\t-\n";
-        let digest = sha256_bytes(format!("{header}{body}").as_bytes())?;
-        let document = format!("{header}{digest}\n{body}");
-        assert_eq!(&document[decode(&document, &identity, 200)?..], body);
-        assert!(decode(&document, &identity, 201).is_err());
-        let edited = document.replace("1.2", "1.3");
-        assert!(decode(&edited, &identity, 150).is_err());
-        Ok(())
-    }
 
     #[test]
     fn scans_only_installed_packages_and_reports_holds() -> Result<()> {

@@ -24,6 +24,7 @@ macro_rules! errln {
 mod check;
 mod config;
 mod control;
+mod derived;
 mod install;
 mod install_plan;
 mod marks;
@@ -75,7 +76,7 @@ Usage: fuc [--cache DIR] [--no-install-recommends] [--phased MODE] COMMAND
                                  Plan a joint upgrade of installed packages
   upgrade                        Plan upgrades for all installed packages without removals
   full-upgrade [--no-remove] [--plan-out FILE | --apply]
-                                 Plan system upgrades with required removals
+                                 Plan upgrades that may remove automatic packages
   upgradable                     Scan installed packages for newer versions
   mark import-apt                Import APT marks into fuc's state
   mark auto | manual | hold | unhold PACKAGE...
@@ -180,6 +181,10 @@ fn launch_error(command: &Command, error: std::io::Error) -> String {
 }
 
 fn sha256_bytes(bytes: &[u8]) -> Result<String> {
+    sha256_chunks(&[bytes])
+}
+
+fn sha256_chunks(chunks: &[&[u8]]) -> Result<String> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -189,11 +194,9 @@ fn sha256_bytes(bytes: &[u8]) -> Result<String> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|error| launch_error(&command, error))?;
-    let write = child
-        .stdin
-        .take()
-        .ok_or("missing SHA-256 input")?
-        .write_all(bytes);
+    let mut input = child.stdin.take().ok_or("missing SHA-256 input")?;
+    let write = chunks.iter().try_for_each(|bytes| input.write_all(bytes));
+    drop(input);
     let output = child.wait_with_output()?;
     write?;
     if !output.status.success() {

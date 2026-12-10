@@ -96,6 +96,24 @@ pub fn open_private(path: &Path, limit: u64) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
+pub fn stamp(file: &File) -> Result<String> {
+    let meta = file.metadata()?;
+    Ok(format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    ))
+}
+
+pub fn watermark_file(cache: &Path) -> Result<Option<File>> {
+    open_private(&cache.join(WATERMARK), MAX_BYTES)
+}
+
 /// The newest signed Release date accepted for each source.
 pub struct Watermark {
     path: PathBuf,
@@ -106,7 +124,7 @@ pub struct Watermark {
 impl Watermark {
     pub fn load(cache: &Path) -> Result<Self> {
         let path = cache.join(WATERMARK);
-        let Some(file) = open_private(&path, MAX_BYTES)? else {
+        let Some(file) = watermark_file(cache)? else {
             return Ok(Self {
                 path,
                 dates: BTreeMap::new(),

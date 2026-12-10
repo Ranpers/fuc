@@ -42,9 +42,9 @@ To install a local archive, use `fuc install ./package.deb --plan-out local.plan
 | `fuc upgradable` | Candidate versions for installed packages, including holds |
 | `fuc upgrade jq libjq1` | A joint upgrade of the named packages |
 | `fuc upgrade` | A system upgrade that keeps installed packages and can add dependencies |
-| `fuc full-upgrade` | A system upgrade that can also remove conflicting packages |
+| `fuc full-upgrade` | A system upgrade that can remove conflicting automatic packages |
 
-Full upgrades protect held and essential packages, as well as packages listed in `/etc/fuc/keep`. If an upgrade needs a replacement for a package it will remove, fuc can install the replacement first. Packages that cannot be upgraded in a supported order are kept back. Use `--no-remove` to require a removal-free full-upgrade plan.
+Full upgrades retain manually installed packages, packages on hold, protected system packages, and packages listed in `/etc/fuc/keep`. If an upgrade needs a replacement for an automatic package it will remove, fuc can install the replacement first. The plan gives the reason when a conflict or an unsupported installation order keeps back an upgrade. Use `--no-remove` to require a removal-free full-upgrade plan.
 
 Phased updates are honoured: fuc hashes the source package, the version, and `/etc/machine-id` into a value between 0 and 99 and keeps a version back while that value is at or above its `Phased-Update-Percentage`, so the percentage is exact and `0` defers everyone. Deferred versions are not hidden: `fuc upgradable` lists them with the percentage, this machine's value, and the verdict, `fuc policy` shows the same for every version, and an upgrade plan says `Keep back foo=1.2 [phased 10%]`. Use `--phased always` to install deferred updates now or `--phased never` to hold every phased version; the choice is saved in the plan. Set `FUC_MACHINE_ID` to give a fleet or a test run a stable identity instead of `/etc/machine-id`. fuc uses its own randomizer, so the deferred set differs from APT's.
 
@@ -109,7 +109,11 @@ By default, fuc uses the `main` component of Debian's `trixie`, `trixie-updates`
 
 The cache keeps the uncompressed index text, which the Release signs directly. When an index changes and the repository publishes a single-hop signed diff from the cached text to the new one, fuc applies the diff after checking the result against the Release; otherwise it downloads a compressed copy and decompresses it. The cache is therefore larger than a compressed mirror but updates transfer much less and reads need no decompression.
 
+When a repository advertises By-Hash, fuc first requests signed index files by their SHA-256 hash. A missing hash address falls back to the named file. An index that fails verification leaves the previous cache in place.
+
 fuc records the newest signed Release date it has accepted for each source in `release-watermark` in the cache directory, and refuses older metadata. A replayed index is therefore rejected even when the cached copy is missing or damaged. fuc also refuses to use a cache directory that other users can write to.
+
+Queries and repository-backed install previews reuse derived indexes from the current cache snapshot. Changes to the source indexes, watermark, keys, pins, or Release validity cause fuc to verify and rebuild them. Applying a package plan rebuilds it from the signed indexes before invoking dpkg.
 
 To add a third-party repository, save a deb822 file such as `/etc/fuc/sources.list.d/example.sources`. Point `Signed-By` to the public key published by the repository operator.
 

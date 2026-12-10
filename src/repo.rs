@@ -27,6 +27,7 @@ const DETACHED: u64 = 1 << 63;
 const BUNDLE_MAX: u64 = 4 * 1024 * 1024 * 1024;
 const COMPARE_MAX: usize = 8 * 1024 * 1024;
 const FETCH_PARALLEL: usize = 4;
+const INDEX_COMPRESSION: [&str; 2] = [".xz", ".gz"];
 
 #[derive(Clone)]
 struct FileInfo {
@@ -37,6 +38,10 @@ struct FileInfo {
 
 impl FileInfo {
     fn new(path: &str, size: &str, hash: &str) -> Result<Self> {
+        Self::with_size(path, size.parse()?, hash)
+    }
+
+    fn with_size(path: &str, size: u64, hash: &str) -> Result<Self> {
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("invalid SHA-256 in repository metadata".into());
         }
@@ -52,7 +57,7 @@ impl FileInfo {
         }
         Ok(Self {
             path: path.to_owned(),
-            size: size.parse()?,
+            size,
             hash: hash.to_ascii_lowercase(),
         })
     }
@@ -141,6 +146,7 @@ impl Release {
             if parts.next().is_some() {
                 continue;
             }
+            let path = path.strip_prefix("./").unwrap_or(path);
             if let Ok(index) = FileInfo::new(path, size, hash) {
                 paths.insert(path.to_owned(), index);
             }
@@ -149,12 +155,9 @@ impl Release {
         // An uncompressed index is the form the cache stores, so it is the
         // preferred variant; the compressed ones are only a transport.
         let find = |base: &str| -> Result<Option<FileInfo>> {
-            for extension in ["", ".xz", ".gz"] {
+            for extension in [""].into_iter().chain(INDEX_COMPRESSION) {
                 let path = format!("{base}{extension}");
-                if let Some(index) = paths
-                    .get(path.as_str())
-                    .or_else(|| paths.get(format!("./{path}").as_str()))
-                {
+                if let Some(index) = paths.get(&path) {
                     if index.size > INDEX_MAX {
                         return Err(format!("index exceeds the size limit: {path}").into());
                     }
@@ -219,17 +222,37 @@ pub struct Archive {
 impl Archive {
     pub fn from_record(record: &Record<'_>, suite: Arc<str>, mirror: Arc<str>) -> Result<Self> {
         let filename = field(record, "Filename")?;
-        let file = FileInfo::new(
+        Self::from_index(
+            suite,
+            mirror,
             filename.strip_prefix("./").unwrap_or(filename),
-            field(record, "Size")?,
+            field(record, "Size")?.parse()?,
             field(record, "SHA256")?,
-        )?;
+        )
+    }
+
+    pub fn from_index(
+        suite: Arc<str>,
+        mirror: Arc<str>,
+        path: &str,
+        size: u64,
+        hash: &str,
+    ) -> Result<Self> {
         Ok(Self {
             suite,
             mirror,
             local: None,
-            file,
+            file: FileInfo::with_size(path, size, hash)?,
         })
+    }
+
+    pub fn index_fields(&self) -> (&str, &str, u64, &str) {
+        (
+            &self.mirror,
+            &self.file.path,
+            self.file.size,
+            &self.file.hash,
+        )
     }
 
     fn filename(&self) -> &str {
@@ -590,6 +613,15 @@ pub fn bundle_digest(cache: &Path) -> Result<String> {
     sha256_input(open_bundle(cache)?.into())
 }
 
+pub fn cache_generation(cache: &Path) -> Result<String> {
+    let bundle = trust::stamp(&open_bundle(cache)?)?;
+    let watermark = match trust::watermark_file(cache)? {
+        Some(file) => trust::stamp(&file)?,
+        None => "-".to_owned(),
+    };
+    Ok(format!("{bundle}/{watermark}"))
+}
+
 fn read_bundle(
     cache: &Path,
     work: &Path,
@@ -864,7 +896,6 @@ pub fn update(cache: &Path) -> Result<()> {
                 source.suite
             )?;
         }
-        watermark.store()?;
         return Ok(());
     }
     // Stage every index block first, reusing or downloading each one in
@@ -896,11 +927,21 @@ pub fn update(cache: &Path) -> Result<()> {
                         .cloned()
                 })
                 .flatten();
+            let mut compressed_variants = Vec::new();
+            if !compressed(&index.path) {
+                for extension in INDEX_COMPRESSION {
+                    if let Some(variant) = release.paths.get(&format!("{}{extension}", index.path))
+                    {
+                        compressed_variants.push((extension, variant.clone()));
+                    }
+                }
+            }
             jobs.push(IndexJob {
                 number: jobs.len(),
                 prefix: prefix.clone(),
                 by_hash: release.by_hash,
                 index: index.clone(),
+                compressed_variants,
                 diff_index,
                 previous,
             });
@@ -1001,6 +1042,7 @@ struct IndexJob {
     prefix: String,
     by_hash: bool,
     index: FileInfo,
+    compressed_variants: Vec<(&'static str, FileInfo)>,
     /// The signed patch index for an uncompressed index, when the Release
     /// lists one.
     diff_index: Option<FileInfo>,
@@ -1027,6 +1069,32 @@ struct Stage {
     patched: bool,
 }
 
+fn fetch_signed_index(job: &IndexJob, index: &FileInfo, destination: &Path) -> Result<bool> {
+    if index.size > INDEX_MAX {
+        return Err(format!("index exceeds the size limit: {}", index.path).into());
+    }
+    if job.by_hash {
+        let base = match index.path.rsplit_once('/') {
+            Some((directory, _)) => format!("{}/{}", job.prefix, directory),
+            None => job.prefix.clone(),
+        };
+        let by_hash = format!("{base}/by-hash/SHA256/{}", index.hash);
+        if fetch_optional(&by_hash, destination, index.size)? {
+            index.verify(destination)?;
+            return Ok(true);
+        }
+    }
+    if !fetch_optional(
+        &format!("{}/{}", job.prefix, index.path),
+        destination,
+        index.size,
+    )? {
+        return Ok(false);
+    }
+    index.verify(destination)?;
+    Ok(true)
+}
+
 fn stage_index(
     job: &IndexJob,
     work: &Path,
@@ -1046,30 +1114,6 @@ fn stage_index(
             patched: false,
         });
     }
-    if compressed(&job.index.path) {
-        // The Release offers only a compressed variant: keep the block as it
-        // is and decompress it when it is read.
-        if job.by_hash {
-            let dir = job.index.path.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let base = if dir.is_empty() {
-                job.prefix.clone()
-            } else {
-                format!("{}/{}", job.prefix, dir)
-            };
-            let by_hash = format!("{base}/by-hash/SHA256/{}", job.index.hash);
-            if fetch_optional(&by_hash, &destination, job.index.size)? {
-                job.index.verify(&destination)?;
-                return Ok(Stage::default());
-            }
-        }
-        fetch(
-            &format!("{}/{}", job.prefix, job.index.path),
-            &destination,
-            job.index.size,
-        )?;
-        job.index.verify(&destination)?;
-        return Ok(Stage::default());
-    }
     // The cache stores the uncompressed text: patch it when the signed patch
     // index allows, otherwise download a compressed variant and decompress it.
     if let Some(text) = patched_index(job, work, blocks, bundle)? {
@@ -1081,10 +1125,8 @@ fn stage_index(
         });
     }
     let archive = work.join(format!("download-{}", job.number));
-    let limit = job.index.size.saturating_add(1 << 20).max(1);
-    for extension in [".xz", ".gz"] {
-        let url = format!("{}/{}{extension}", job.prefix, job.index.path);
-        if fetch_optional(&url, &archive, limit)? {
+    for (extension, variant) in &job.compressed_variants {
+        if fetch_signed_index(job, variant, &archive)? {
             decompress_to(
                 &archive,
                 &destination,
@@ -1096,13 +1138,39 @@ fn stage_index(
             return Ok(Stage::default());
         }
     }
-    fetch(
-        &format!("{}/{}", job.prefix, job.index.path),
-        &destination,
-        job.index.size,
-    )?;
-    job.index.verify(&destination)?;
-    Ok(Stage::default())
+    if fetch_signed_index(job, &job.index, &destination)? {
+        return Ok(Stage::default());
+    }
+    // Some repositories sign only the text but serve a compressed copy.
+    if !compressed(&job.index.path) {
+        let limit = job.index.size.saturating_add(1 << 20);
+        for extension in INDEX_COMPRESSION {
+            if job
+                .compressed_variants
+                .iter()
+                .any(|(signed, _)| *signed == extension)
+            {
+                continue;
+            }
+            let url = format!("{}/{}{extension}", job.prefix, job.index.path);
+            if fetch_optional(&url, &archive, limit)? {
+                decompress_to(
+                    &archive,
+                    &destination,
+                    extension,
+                    job.index.size,
+                    &job.index.path,
+                )?;
+                job.index.verify(&destination)?;
+                return Ok(Stage::default());
+            }
+        }
+    }
+    Err(format!(
+        "repository file not found: {}/{}",
+        job.prefix, job.index.path
+    )
+    .into())
 }
 
 fn decompress_to(
@@ -1183,37 +1251,30 @@ fn patched_index(
         job.prefix,
         diff_index.path.trim_end_matches("/Index")
     );
-    let patch_text = if let Some((hash, size, name)) = &patch.patches {
-        if !fetch_optional(&format!("{base}/{name}"), &patch_path, DIFF_MAX)? {
-            return Ok(None);
+    // Debian may list the raw patch checksum even when it only serves the
+    // compressed download. A failed patch can fall back to the signed index.
+    for (hash, size, name) in patch.download.iter().chain(&patch.patches) {
+        let Ok(info) = FileInfo::new(name, &size.to_string(), hash) else {
+            continue;
+        };
+        if info.size > DIFF_MAX
+            || !fetch_optional(&format!("{base}/{}", info.path), &patch_path, info.size)
+                .unwrap_or(false)
+            || info.verify(&patch_path).is_err()
+        {
+            continue;
         }
-        if sha256_file(&patch_path)? != *hash {
-            return Ok(None);
+        let Ok(patch_text) = unpack(&patch_path, &info) else {
+            continue;
+        };
+        let Ok(text) = apply_patch(&old, &patch_text) else {
+            continue;
+        };
+        if text.len() as u64 == job.index.size && sha256_bytes(text.as_bytes())? == job.index.hash {
+            return Ok(Some(text));
         }
-        let _ = size;
-        match fs::read_to_string(&patch_path) {
-            Ok(text) => text,
-            Err(_) => return Ok(None),
-        }
-    } else if let Some((hash, size, name)) = &patch.download {
-        if !fetch_optional(&format!("{base}/{name}"), &patch_path, DIFF_MAX)? {
-            return Ok(None);
-        }
-        if sha256_file(&patch_path)? != *hash {
-            return Ok(None);
-        }
-        let info = FileInfo::new(name, &size.to_string(), hash)?;
-        unpack(&patch_path, &info)?
-    } else {
-        return Ok(None);
-    };
-    let Ok(text) = apply_patch(&old, &patch_text) else {
-        return Ok(None);
-    };
-    if text.len() as u64 != job.index.size || sha256_bytes(text.as_bytes())? != job.index.hash {
-        return Ok(None);
     }
-    Ok(Some(text))
+    Ok(None)
 }
 
 struct DiffPatch {
@@ -1229,8 +1290,7 @@ struct DiffIndex {
 }
 
 impl DiffIndex {
-    /// Finds the patch that turns the index with `old_hash` into the current
-    /// one, preferring the listed downloads.
+    /// Finds the available forms of the patch for an index with `old_hash`.
     fn patch_for(&self, old_hash: &str) -> Option<DiffPatch> {
         let name = &self.history.iter().find(|(hash, _, _)| hash == old_hash)?.2;
         let find = |list: &[(String, u64, String)], suffix: &str| {
@@ -1581,23 +1641,35 @@ mod tests {
             sha256_bytes(new.as_bytes())?,
             sha256_bytes(patch.as_bytes())?,
         );
+        let root = scratch.path.join("repo/main/binary-amd64/Packages.diff");
+        fs::create_dir_all(&root)?;
+        let plain = root.join("2024-01-01.1");
+        let gzip = root.join("2024-01-01.1.gz");
+        fs::write(&plain, patch)?;
+        crate::run(
+            command("gzip")
+                .args(["--no-name", "--stdout", "--"])
+                .arg(&plain)
+                .stdout(File::create(&gzip)?),
+        )?;
+        fs::remove_file(&plain)?;
+        let compressed_hash = sha256_file(&gzip)?;
+        let compressed_size = fs::metadata(&gzip)?.len();
         let diff = format!(
-            "SHA256-Current: {new_hash} {}\nSHA256-History:\n {old_hash} {} 2024-01-01.1\nSHA256-Patches:\n {patch_hash} {} 2024-01-01.1\n",
+            "SHA256-Current: {new_hash} {}\nSHA256-History:\n {old_hash} {} 2024-01-01.1\nSHA256-Patches:\n {patch_hash} {} 2024-01-01.1\nSHA256-Download:\n {compressed_hash} {compressed_size} 2024-01-01.1.gz\n",
             new.len(),
             old.len(),
             patch.len()
         );
         let diff_hash = sha256_bytes(diff.as_bytes())?;
-        let root = scratch.path.join("repo/main/binary-amd64/Packages.diff");
-        fs::create_dir_all(&root)?;
         fs::write(root.join("Index"), &diff)?;
-        fs::write(root.join("2024-01-01.1"), patch)?;
         let bundle = scratch.path.join("old-bundle");
         fs::write(&bundle, old)?;
         let job = IndexJob {
             number: 1,
             prefix: format!("file://{}", scratch.path.join("repo").display()),
             by_hash: false,
+            compressed_variants: Vec::new(),
             index: FileInfo::new(
                 "main/binary-amd64/Packages",
                 &new.len().to_string(),
@@ -1615,9 +1687,79 @@ mod tests {
             )?),
         };
         let blocks = HashMap::from([(old_hash.clone(), (0, old.len() as u64))]);
-        let text = patched_index(&job, &scratch.path, Some(&blocks), &bundle)?
-            .ok_or("the patch was not applied")?;
-        assert_eq!(text, new);
+        let stage = stage_index(&job, &scratch.path, Some(&blocks), &bundle)?;
+        assert!(stage.patched);
+        assert_eq!(fs::read_to_string(scratch.path.join("index-1"))?, new);
+
+        fs::remove_file(&gzip)?;
+        fs::write(&plain, patch)?;
+        let stage = stage_index(&job, &scratch.path, Some(&blocks), &bundle)?;
+        assert!(stage.patched);
+        assert_eq!(fs::read_to_string(scratch.path.join("index-1"))?, new);
+
+        fs::write(plain, "invalid patch")?;
+        fs::write(root.with_file_name("Packages"), new)?;
+        let stage = stage_index(&job, &scratch.path, Some(&blocks), &bundle)?;
+        assert!(!stage.patched);
+        assert_eq!(fs::read_to_string(scratch.path.join("index-1"))?, new);
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_a_signed_compressed_index_by_hash_before_using_the_named_url() -> Result<()> {
+        let work = Scratch::new(&std::env::temp_dir())?;
+        let repo = work.path.join("repo");
+        let directory = repo.join("main/binary-amd64");
+        let hashed = directory.join("by-hash/SHA256");
+        fs::create_dir_all(&hashed)?;
+        let text = "Package: example\nVersion: 1\nArchitecture: amd64\n";
+        let input = work.path.join("input");
+        fs::write(&input, text)?;
+        let gzip = work.path.join("compressed");
+        crate::run(
+            command("gzip")
+                .args(["--no-name", "--stdout", "--"])
+                .arg(&input)
+                .stdout(File::create(&gzip)?),
+        )?;
+        let compressed_bytes = fs::read(&gzip)?;
+        let path = "main/binary-amd64/Packages";
+        let variant = FileInfo::new(
+            &format!("{path}.gz"),
+            &compressed_bytes.len().to_string(),
+            &sha256_file(&gzip)?,
+        )?;
+        let addressed = hashed.join(&variant.hash);
+        let named = directory.join("Packages.gz");
+        fs::rename(gzip, &addressed)?;
+        fs::write(&named, b"outdated mirror data")?;
+        let job = IndexJob {
+            number: 0,
+            prefix: format!("file://{}", repo.display()),
+            by_hash: true,
+            index: FileInfo::new(path, &text.len().to_string(), &sha256_file(&input)?)?,
+            compressed_variants: vec![(".gz", variant)],
+            diff_index: None,
+            previous: None,
+        };
+        let bundle = work.path.join("indexes");
+        fs::write(&bundle, b"existing bundle")?;
+        let staged = work.path.join("index-0");
+        stage_index(&job, &work.path, None, &bundle)?;
+        assert_eq!(fs::read_to_string(&staged)?, text);
+
+        fs::rename(&addressed, &named)?;
+        stage_index(&job, &work.path, None, &bundle)?;
+        assert_eq!(fs::read_to_string(&staged)?, text);
+
+        let mut corrupted = compressed_bytes;
+        corrupted[0] ^= 1;
+        fs::write(&addressed, corrupted)?;
+        let error = stage_index(&job, &work.path, None, &bundle)
+            .err()
+            .expect("an invalid by-hash response must fail verification");
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert_eq!(fs::read(&bundle)?, b"existing bundle");
         Ok(())
     }
 

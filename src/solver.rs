@@ -7,6 +7,10 @@ use crate::control::{
 };
 use crate::policy::{Policy, compare};
 use crate::repo::{Archive, IndexSource};
+use crate::system::is_automatic;
+
+#[path = "solver_catalog.rs"]
+mod catalog;
 
 type PackageId = usize;
 const MAX_DECISIONS: usize = 256;
@@ -110,6 +114,21 @@ struct Provider {
     version: Option<String>,
 }
 
+fn provided_versions(text: &str) -> impl Iterator<Item = Result<(&str, Option<&str>)>> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let provided = Atom::parse(value)?;
+            let version = match provided.version {
+                None => None,
+                Some(("=", version)) => Some(version),
+                Some(_) => return Err(format!("invalid versioned Provides: {value}").into()),
+            };
+            Ok((provided.name, version))
+        })
+}
+
 struct Dependency {
     expression: String,
     pre: bool,
@@ -149,21 +168,21 @@ pub struct Solver {
     reinstall: bool,
     phased_policy: crate::phased::Policy,
     machine_id: Option<String>,
-    system_keep: Option<HashSet<String>>,
     repair_reserved: Option<HashSet<String>>,
 }
 
 #[derive(Clone)]
-struct Selection {
+struct Selection<'a> {
     selected: Vec<Option<PackageId>>,
     reasons: Vec<Option<String>>,
     active: Vec<usize>,
     removed: Vec<PackageId>,
+    removable: &'a [bool],
     repair_targets: HashSet<PackageId>,
     skipped_recommends: HashSet<(PackageId, usize)>,
 }
 
-impl Selection {
+impl Selection<'_> {
     fn new(slots: &[Slot]) -> Self {
         let selected: Vec<_> = slots.iter().map(|slot| slot.installed).collect();
         let active = selected
@@ -176,6 +195,7 @@ impl Selection {
             reasons: vec![None; slots.len()],
             active,
             removed: Vec::new(),
+            removable: &[],
             repair_targets: HashSet::new(),
             skipped_recommends: HashSet::new(),
         }
@@ -283,7 +303,6 @@ impl Solver {
             reinstall: false,
             phased_policy: crate::phased::Policy::default(),
             machine_id: crate::phased::machine_id(),
-            system_keep: None,
             repair_reserved: None,
         }
     }
@@ -394,22 +413,15 @@ impl Solver {
                 id,
                 version: Some(package.version.clone()),
             });
-        for value in package
-            .provides
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            let provided = Atom::parse(value)?;
-            let version = match provided.version {
-                None => None,
-                Some(("=", version)) => Some(version.to_owned()),
-                Some(_) => return Err(format!("invalid versioned Provides: {value}").into()),
-            };
+        for provide in provided_versions(&package.provides) {
+            let (name, version) = provide?;
             self.providers
-                .entry(provided.name.to_owned())
+                .entry(name.to_owned())
                 .or_default()
-                .push(Provider { id, version });
+                .push(Provider {
+                    id,
+                    version: version.map(str::to_owned),
+                });
         }
         slot.versions.push(id);
         self.packages.push(package);
@@ -664,11 +676,11 @@ impl Solver {
         Ok(())
     }
 
-    fn picked(&self, selection: &Selection, id: PackageId) -> bool {
+    fn picked(&self, selection: &Selection<'_>, id: PackageId) -> bool {
         selection.selected[self.packages[id].slot] == Some(id)
     }
 
-    fn selectable(&self, selection: &Selection, id: PackageId) -> bool {
+    fn selectable(&self, selection: &Selection<'_>, id: PackageId) -> bool {
         let slot = self.packages[id].slot;
         self.allowed[id]
             && !self.phased[id]
@@ -678,20 +690,12 @@ impl Solver {
                 || self.packages[id].priority >= self.installed_priority(slot))
     }
 
-    fn removable(&self, selection: &Selection, id: PackageId) -> bool {
-        let Some(keep) = &self.system_keep else {
-            return false;
-        };
-        let package = &self.packages[id];
-        package.archive.is_none()
-            && !package.held
-            && !package.protected
-            && selection.reasons[package.slot].is_none()
-            && !keep.contains(&package.name)
-            && !keep.contains(&format!("{}:{}", package.name, package.arch))
+    fn removable(&self, selection: &Selection<'_>, id: PackageId) -> bool {
+        selection.removable.get(id) == Some(&true)
+            && selection.reasons[self.packages[id].slot].is_none()
     }
 
-    fn validate(&mut self, selection: &Selection) -> Result<Option<Issue>> {
+    fn validate(&mut self, selection: &Selection<'_>) -> Result<Option<Issue>> {
         for &slot in &selection.active {
             let Some(id) = selection.selected[slot] else {
                 continue;
@@ -835,7 +839,7 @@ impl Solver {
         Ok(None)
     }
 
-    fn satisfy(&mut self, selection: &mut Selection, depth: usize) -> Result<Outcome> {
+    fn satisfy(&mut self, selection: &mut Selection<'_>, depth: usize) -> Result<Outcome> {
         let Some(issue) = self.validate(selection)? else {
             return Ok(match self.schedule(selection) {
                 Ok(stages) => Outcome::Planned(stages),
@@ -1004,7 +1008,7 @@ impl Solver {
     fn choose_installs(
         &mut self,
         targets: &[Target],
-        selection: &mut Selection,
+        selection: &mut Selection<'_>,
         depth: usize,
     ) -> Result<Outcome> {
         let Some((target, rest)) = targets.split_first() else {
@@ -1030,7 +1034,7 @@ impl Solver {
         Ok(Outcome::Blocked(last))
     }
 
-    fn plan(&self, selection: &Selection, targets: Vec<PackageId>, schedule: Schedule) -> Plan {
+    fn plan(&self, selection: &Selection<'_>, targets: Vec<PackageId>, schedule: Schedule) -> Plan {
         let reasons = selection
             .active
             .iter()
@@ -1113,7 +1117,7 @@ impl Solver {
     fn choose_upgrades(
         &mut self,
         targets: &[Target],
-        selection: &mut Selection,
+        selection: &mut Selection<'_>,
         depth: usize,
     ) -> Result<Outcome> {
         let Some((target, rest)) = targets.split_first() else {
@@ -1195,9 +1199,25 @@ impl Solver {
         }
     }
 
-    pub fn full_upgrade(&mut self, keep: HashSet<String>, allow_remove: bool) -> Result<Plan> {
+    pub fn full_upgrade(
+        &mut self,
+        keep: &HashSet<&str>,
+        automatic: &HashSet<&str>,
+        allow_remove: bool,
+    ) -> Result<Plan> {
         self.prepare();
-        self.system_keep = allow_remove.then_some(keep);
+        let mut removable = Vec::new();
+        if allow_remove {
+            removable.resize(self.packages.len(), false);
+            for id in self.slots.iter().filter_map(|slot| slot.installed) {
+                let package = &self.packages[id];
+                removable[id] = !package.held
+                    && !package.protected
+                    && !keep.contains(package.name.as_str())
+                    && !keep.contains(format!("{}:{}", package.name, package.arch).as_str())
+                    && is_automatic(&package.name, &package.arch, automatic, &self.native);
+            }
+        }
         let mut candidates = Vec::new();
         let mut kept_back = Vec::new();
         let mut kept_back_reasons = HashMap::new();
@@ -1242,6 +1262,7 @@ impl Solver {
             a.name.cmp(&b.name).then(a.arch.cmp(&b.arch))
         });
         let mut selection = Selection::new(&self.slots);
+        selection.removable = &removable;
         let mut stages = Schedule::default();
         let mut attempts = 0;
         let mut batches = vec![candidates.as_slice()];
@@ -1275,13 +1296,22 @@ impl Solver {
                     }
                 }
             }
-            if let Outcome::Planned(next) = outcome {
-                stages = next;
-                selection = trial;
-            } else if batch.len() > 1 {
-                let (first, second) = batch.split_at(batch.len() / 2);
-                batches.push(second);
-                batches.push(first);
+            match outcome {
+                Outcome::Planned(next) => {
+                    stages = next;
+                    selection = trial;
+                }
+                Outcome::Blocked(reason) | Outcome::Limited(reason) => {
+                    if let [target] = batch {
+                        if let Some(installed) = self.slots[target.slot].installed {
+                            kept_back_reasons.insert(installed, reason);
+                        }
+                    } else {
+                        let (first, second) = batch.split_at(batch.len() / 2);
+                        batches.push(second);
+                        batches.push(first);
+                    }
+                }
             }
         }
         let mut targets = Vec::new();
@@ -1295,7 +1325,6 @@ impl Solver {
         }
         kept_back.sort_by_key(|id| (&self.packages[*id].name, &self.packages[*id].arch));
         self.attempts = attempts;
-        self.system_keep = None;
         let mut plan = self.plan(&selection, targets, stages);
         plan.kept_back = kept_back;
         plan.kept_back_reasons = kept_back_reasons;
@@ -1388,7 +1417,7 @@ impl Solver {
         Ok((self.plan(&selection, Vec::new(), schedule), diagnostics))
     }
 
-    fn activate_repair_root(&self, selection: &mut Selection, id: PackageId) {
+    fn activate_repair_root(&self, selection: &mut Selection<'_>, id: PackageId) {
         if self.packages[id].state == LocalState::Pending {
             selection.choose(self.packages[id].slot, id, "resume configuration");
         } else {
@@ -1396,7 +1425,7 @@ impl Solver {
         }
     }
 
-    fn needs_repair(&mut self, selection: &Selection, id: PackageId) -> Result<bool> {
+    fn needs_repair(&mut self, selection: &Selection<'_>, id: PackageId) -> Result<bool> {
         if self.packages[id].state == LocalState::Pending {
             return Ok(!self.picked(selection, id));
         }
@@ -1409,7 +1438,7 @@ impl Solver {
         }))
     }
 
-    fn schedule(&mut self, selection: &Selection) -> Result<Schedule> {
+    fn schedule(&mut self, selection: &Selection<'_>) -> Result<Schedule> {
         let installed: Vec<_> = self
             .slots
             .iter()
@@ -1715,6 +1744,30 @@ mod tests {
 
     fn available_all(name: &str, version: &str, relations: &str) -> String {
         available(name, version, relations).replace("Architecture: amd64", "Architecture: all")
+    }
+
+    #[test]
+    fn catalog_preserves_candidates_and_rejects_partial_imports() -> Result<()> {
+        let installed = installed("aa-live", "");
+        let index = available("aa-live", "2", "Depends: aa-virtual (>= 2),\n bb-extra")
+            + &available_all("bb-provider", "2", "Provides: aa-virtual (= 2)")
+            + &available("bb-extra", "1", "");
+        let mut original = Solver::new("amd64", &installed)?;
+        original.add_index(&index, "trixie", MIRROR)?;
+        let data = original.cached_catalog(4096).expect("cacheable candidates");
+        let mut restored = Solver::new("amd64", &installed)?;
+        assert!(!restored.restore_catalog(&data[..data.len() - 1])?);
+        assert_eq!(restored.packages.len(), 1);
+        assert!(restored.restore_catalog(&data)?);
+        assert_eq!(
+            restored.cached_catalog(4096).as_deref(),
+            Some(data.as_slice())
+        );
+        let from_index = original.solve("aa-live")?;
+        let from_cache = restored.solve("aa-live")?;
+        assert_eq!(names(&original, &from_index), names(&restored, &from_cache));
+        assert_eq!(from_index.reasons, from_cache.reasons);
+        Ok(())
     }
 
     fn phased_available(name: &str, version: &str, percentage: u64) -> String {
@@ -2104,7 +2157,7 @@ mod tests {
         let index =
             phased_available("aa-live", "3", percentage - 1) + &available("aa-other", "3", "");
         solver.add_index(&index, "trixie", MIRROR)?;
-        let plan = solver.full_upgrade(HashSet::new(), false)?;
+        let plan = solver.full_upgrade(&HashSet::new(), &HashSet::new(), false)?;
         assert_eq!(names(&solver, &plan), [["aa-other:amd64=3"]]);
         assert_eq!(
             plan.kept_back
@@ -2194,20 +2247,31 @@ mod tests {
 
     #[test]
     fn system_upgrade_removes_only_when_allowed_and_keeps_protected_packages() -> Result<()> {
-        let status =
-            installed("aa-app", "") + &installed("bb-old", "") + &installed("cc-independent", "");
+        let status = installed("aa-app", "")
+            + &installed_all("bb-old", "")
+            + &installed("cc-independent", "");
         let index =
             available("aa-app", "2", "Conflicts: bb-old") + &available("cc-independent", "2", "");
         let mut solver = Solver::new("amd64", &status)?;
         solver.add_index(&index, "trixie", MIRROR)?;
-        let full = solver.full_upgrade(HashSet::new(), true)?;
+        let manual = solver.full_upgrade(&HashSet::new(), &HashSet::new(), true)?;
+        assert!(manual.removals.is_empty());
+        assert_eq!(solver.packages[manual.kept_back[0]].name, "aa-app");
+        assert_eq!(solver.packages[manual.targets[0]].name, "cc-independent");
+        assert_eq!(
+            manual.kept_back_reasons[&manual.kept_back[0]],
+            "aa-app:amd64=2 conflicts with or breaks bb-old:all=1"
+        );
+
+        let automatic = HashSet::from(["bb-old"]);
+        let full = solver.full_upgrade(&HashSet::new(), &automatic, true)?;
         assert_eq!(solver.packages[full.removals[0]].name, "bb-old");
         assert_eq!(full.targets.len(), 2);
-        let safe = solver.full_upgrade(HashSet::new(), false)?;
+        let safe = solver.full_upgrade(&HashSet::new(), &automatic, false)?;
         assert!(safe.removals.is_empty());
         assert_eq!(solver.packages[safe.kept_back[0]].name, "aa-app");
         assert_eq!(solver.packages[safe.targets[0]].name, "cc-independent");
-        let protected = solver.full_upgrade(HashSet::from(["bb-old:amd64".into()]), true)?;
+        let protected = solver.full_upgrade(&HashSet::from(["bb-old:all"]), &automatic, true)?;
         assert!(protected.removals.is_empty());
         assert_eq!(solver.packages[protected.kept_back[0]].name, "aa-app");
         Ok(())
@@ -2222,7 +2286,7 @@ mod tests {
             + &available("dd-new", "1", "");
         let mut solver = Solver::new("amd64", &status)?;
         solver.add_index(&index, "trixie", MIRROR)?;
-        let plan = solver.full_upgrade(HashSet::new(), true)?;
+        let plan = solver.full_upgrade(&HashSet::new(), &HashSet::from(["bb-old"]), true)?;
         assert_eq!(plan.remove_after, 1);
         assert_eq!(solver.packages[plan.removals[0]].name, "bb-old");
         assert_eq!(
