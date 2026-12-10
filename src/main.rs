@@ -33,6 +33,7 @@ mod phased;
 mod plan_file;
 mod policy;
 mod query;
+mod removal_policy;
 mod remove;
 mod repair;
 mod repo;

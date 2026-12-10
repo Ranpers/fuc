@@ -10,6 +10,7 @@ use crate::install_plan::{self, Binding, Request, SavedPlan};
 use crate::marks::Marks;
 use crate::plan_file::{self, Action, Journal, Operation, PlanFile};
 use crate::policy::Policy;
+use crate::removal_policy::{Kernels, Policy as RemovalPolicy};
 use crate::solver::{Plan, Solver};
 use crate::system::{automatic_marks, is_automatic, keep_entries, keep_policy};
 use crate::transaction::{FrontendLock, status_versions};
@@ -212,6 +213,12 @@ impl Installation {
         let keep = (operation == Operation::FullUpgrade)
             .then(|| keep_policy(Path::new("/")))
             .transpose()?;
+        let kernels = if keep.is_some() {
+            Kernels::read(Path::new("/"), &status, &native)?
+        } else {
+            Kernels::default()
+        };
+        let removal_binding = keep.as_ref().map(|keep| kernels.binding(keep));
         let automatic = upgrades_system(operation)
             .then(|| {
                 Marks::read(Path::new("/"), &native, &status).map(|marks| marks.canonical(&native))
@@ -223,7 +230,7 @@ impl Installation {
             indexes_sha256: "-".to_owned(),
             automatic_sha256: marks_digest(automatic.as_deref())?,
             local_sha256: None,
-            configuration_sha256: configuration(&native, &policy, keep.as_deref())?,
+            configuration_sha256: configuration(&native, &policy, removal_binding.as_deref())?,
         };
         let mut solver = Solver::with_policy(&binding.native, &status, &policy)?;
         solver.set_recommends(request.recommends());
@@ -277,12 +284,16 @@ impl Installation {
                     Request::Install { packages, .. } => solver.solve_many(packages)?,
                     Request::Upgrade { packages, .. } => solver.upgrade(packages)?,
                     Request::FullUpgrade { allow_remove, .. } => solver.full_upgrade(
-                        &keep_entries(keep.as_deref().unwrap_or_default())?,
-                        &automatic
-                            .as_deref()
-                            .unwrap_or_default()
-                            .split_whitespace()
-                            .collect(),
+                        &RemovalPolicy {
+                            keep: &keep_entries(keep.as_deref().unwrap_or_default())?,
+                            automatic: &automatic
+                                .as_deref()
+                                .unwrap_or_default()
+                                .split_whitespace()
+                                .collect(),
+                            native: &native,
+                            kernels: &kernels,
+                        },
                         *allow_remove,
                     )?,
                     Request::Local { .. } => unreachable!("handled above"),
@@ -362,6 +373,9 @@ impl Installation {
                     .map_or("held or no compatible plan", String::as_str)
             )?;
         }
+        for kernel in &plan.retained_kernels {
+            outln!("  Keep {kernel}")?;
+        }
         for (step, stage) in plan.stages.iter().enumerate() {
             outln!("Stage {}", step + 1)?;
             for &id in stage {
@@ -397,7 +411,10 @@ impl Installation {
             .then(|| automatic_marks(root))
             .transpose()?;
         let keep = (self.operation == Operation::FullUpgrade)
-            .then(|| keep_policy(root))
+            .then(|| -> Result<String> {
+                let status = fs::read_to_string(STATUS)?;
+                Ok(Kernels::read(root, &status, &native)?.binding(&keep_policy(root)?))
+            })
             .transpose()?;
         self.binding.check(
             &Binding {

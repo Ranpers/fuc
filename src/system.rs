@@ -5,7 +5,10 @@ use std::path::Path;
 
 use crate::control::{Atom, arch_matches, field, records, split_package, virtual_provides};
 use crate::marks::Marks;
+use crate::removal_policy::{Intent, Kernels, Policy, protected};
 use crate::{Result, capture, command};
+
+pub use crate::removal_policy::is_automatic;
 
 struct Package<'a> {
     name: &'a str,
@@ -13,6 +16,7 @@ struct Package<'a> {
     version: &'a str,
     multi: &'a str,
     protected: bool,
+    protected_automatically: bool,
     held: bool,
 }
 
@@ -21,8 +25,17 @@ impl Package<'_> {
         format!("{}:{}", self.name, self.arch)
     }
 
-    fn removable(&self, keep: &HashSet<&str>) -> bool {
-        !self.protected && !self.held && !kept(self, keep)
+    fn refusal(&self, policy: &Policy<'_>, intent: Intent) -> Option<&'static str> {
+        policy.refusal(
+            self.name,
+            self.arch,
+            self.held,
+            match intent {
+                Intent::Explicit => self.protected,
+                Intent::Automatic => self.protected_automatically,
+            },
+            intent,
+        )
     }
 }
 
@@ -67,9 +80,8 @@ impl<'a> Graph<'a> {
                 arch: field(record, "Architecture")?,
                 version,
                 multi: record.get("Multi-Arch").copied().unwrap_or("no"),
-                protected: record.get("Essential") == Some(&"yes")
-                    || record.get("Protected") == Some(&"yes")
-                    || record.get("Priority") == Some(&"required"),
+                protected: protected(record, Intent::Explicit),
+                protected_automatically: protected(record, Intent::Automatic),
                 held: field(record, "Status")?.starts_with("hold "),
             });
             provides.entry(name).or_default().push((id, Some(version)));
@@ -177,9 +189,7 @@ impl<'a> Graph<'a> {
 
     fn reachable(
         &self,
-        automatic: &HashSet<&str>,
-        keep: &HashSet<&str>,
-        native: &str,
+        policy: &Policy<'_>,
         excluded: &[bool],
         previously_reached: Option<&[bool]>,
     ) -> Vec<bool> {
@@ -187,8 +197,7 @@ impl<'a> Graph<'a> {
         let mut queue = VecDeque::new();
         for (id, package) in self.packages.iter().enumerate() {
             if !excluded[id]
-                && (!is_auto(package, automatic, native)
-                    || !package.removable(keep)
+                && (package.refusal(policy, Intent::Automatic).is_some()
                     || previously_reached.is_some_and(|before| !before[id]))
             {
                 reached[id] = true;
@@ -221,19 +230,8 @@ impl<'a> Graph<'a> {
         packages
     }
 
-    fn unreachable(
-        &self,
-        automatic: &HashSet<&str>,
-        keep: &HashSet<&str>,
-        native: &str,
-    ) -> Vec<String> {
-        let reached = self.reachable(
-            automatic,
-            keep,
-            native,
-            &vec![false; self.packages.len()],
-            None,
-        );
+    fn unreachable(&self, policy: &Policy<'_>) -> Vec<String> {
+        let reached = self.reachable(policy, &vec![false; self.packages.len()], None);
         self.labels(
             reached
                 .into_iter()
@@ -345,27 +343,21 @@ impl<'a> Graph<'a> {
     fn removal(
         &self,
         targets: &[usize],
-        automatic: &HashSet<&str>,
-        keep: &HashSet<&str>,
-        native: &str,
+        policy: &Policy<'_>,
         cleanup: bool,
     ) -> Result<RemovalPlan> {
         let mut removed = vec![false; self.packages.len()];
-        let before = self.reachable(automatic, keep, native, &removed, None);
+        let before = self.reachable(policy, &removed, None);
         for &id in targets {
             let package = &self.packages[id];
-            if !package.removable(keep) {
-                return Err(format!(
-                    "{} is protected, held, or listed in the keep policy",
-                    package.key()
-                )
-                .into());
+            if let Some(reason) = package.refusal(policy, Intent::Explicit) {
+                return Err(format!("cannot remove {} [{reason}]", package.key()).into());
             }
             removed[id] = true;
         }
         self.removal_impacts(&removed)?;
         // Keep pre-existing orphans and their providers when walking the post-removal graph.
-        let after = self.reachable(automatic, keep, native, &removed, Some(&before));
+        let after = self.reachable(policy, &removed, Some(&before));
         let newly_unreachable: Vec<_> = self
             .packages
             .iter()
@@ -394,24 +386,14 @@ impl<'a> Graph<'a> {
             batch,
             candidates,
             impacts,
+            retained_kernels: policy.kernels.notes().collect(),
         })
     }
 
     /// Removes every automatically installed package that nothing retained
     /// depends on, including orphans that predate this command.
-    fn autoremove(
-        &self,
-        automatic: &HashSet<&str>,
-        keep: &HashSet<&str>,
-        native: &str,
-    ) -> Result<RemovalPlan> {
-        let reached = self.reachable(
-            automatic,
-            keep,
-            native,
-            &vec![false; self.packages.len()],
-            None,
-        );
+    fn autoremove(&self, policy: &Policy<'_>) -> Result<RemovalPlan> {
+        let reached = self.reachable(policy, &vec![false; self.packages.len()], None);
         let removed: Vec<bool> = reached.iter().map(|reached| !reached).collect();
         let impacts = self.removal_impacts(&removed)?;
         let batch = self.removal_batch(None, &removed);
@@ -420,6 +402,7 @@ impl<'a> Graph<'a> {
             batch,
             candidates: Vec::new(),
             impacts,
+            retained_kernels: policy.kernels.notes().collect(),
         })
     }
 }
@@ -456,19 +439,11 @@ pub struct RemovalPlan {
     pub batch: Vec<InstalledPackage>,
     pub candidates: Vec<InstalledPackage>,
     pub impacts: Vec<String>,
+    pub retained_kernels: Vec<String>,
 }
 
 fn is_auto(package: &Package<'_>, automatic: &HashSet<&str>, native: &str) -> bool {
     is_automatic(package.name, package.arch, automatic, native)
-}
-
-pub fn is_automatic(name: &str, arch: &str, automatic: &HashSet<&str>, native: &str) -> bool {
-    ((arch == native || arch == "all") && automatic.contains(name))
-        || automatic.contains(format!("{name}:{arch}").as_str())
-}
-
-fn kept(package: &Package<'_>, keep: &HashSet<&str>) -> bool {
-    keep.contains(package.name) || keep.contains(package.key().as_str())
 }
 
 pub fn keep_policy(root: &Path) -> Result<String> {
@@ -507,6 +482,7 @@ pub struct Snapshot {
     pub native: String,
     pub policy: String,
     pub automatic: String,
+    pub kernels: Kernels,
 }
 
 impl Snapshot {
@@ -517,11 +493,13 @@ impl Snapshot {
             .to_owned();
         let policy = keep_policy(root)?;
         let automatic = Marks::read(root, &native, &status)?.canonical(&native);
+        let kernels = Kernels::read(root, &status, &native)?;
         Ok(Self {
             status,
             native,
             policy,
             automatic,
+            kernels,
         })
     }
 
@@ -531,6 +509,12 @@ impl Snapshot {
 
     pub fn removal(&self, targets: &[&str], cleanup: bool, purge: bool) -> Result<RemovalPlan> {
         let graph = Graph::read(&self.status, &self.native)?;
+        let policy = Policy {
+            keep: &self.keeps()?,
+            automatic: &self.automatic.split_whitespace().collect(),
+            native: &self.native,
+            kernels: &self.kernels,
+        };
         let mut installed = Vec::new();
         let mut leftovers = Vec::new();
         let mut seen = HashSet::new();
@@ -560,13 +544,7 @@ impl Snapshot {
                 Err(error) => return Err(error),
             }
         }
-        let mut plan = graph.removal(
-            &installed,
-            &self.automatic.split_whitespace().collect(),
-            &self.keeps()?,
-            &self.native,
-            cleanup,
-        )?;
+        let mut plan = graph.removal(&installed, &policy, cleanup)?;
         plan.targets.extend(leftovers.iter().cloned());
         plan.batch.extend(leftovers);
         Ok(plan)
@@ -574,11 +552,12 @@ impl Snapshot {
 
     pub fn autoremove(&self) -> Result<RemovalPlan> {
         let graph = Graph::read(&self.status, &self.native)?;
-        graph.autoremove(
-            &self.automatic.split_whitespace().collect(),
-            &self.keeps()?,
-            &self.native,
-        )
+        graph.autoremove(&Policy {
+            keep: &self.keeps()?,
+            automatic: &self.automatic.split_whitespace().collect(),
+            native: &self.native,
+            kernels: &self.kernels,
+        })
     }
 
     /// Finds a package left in the removed state, so its configuration files
@@ -640,8 +619,14 @@ pub fn query(target: Option<&str>, root: &Path) -> Result<()> {
     let graph = Graph::read(&snapshot.status, &snapshot.native)?;
     let keep = snapshot.keeps()?;
     let automatic = snapshot.automatic.split_whitespace().collect();
+    let policy = Policy {
+        keep: &keep,
+        automatic: &automatic,
+        native: &snapshot.native,
+        kernels: &snapshot.kernels,
+    };
     let Some(target) = target else {
-        for package in graph.unreachable(&automatic, &keep, &snapshot.native) {
+        for package in graph.unreachable(&policy) {
             outln!("{package}")?;
         }
         return Ok(());
@@ -658,11 +643,8 @@ pub fn query(target: Option<&str>, root: &Path) -> Result<()> {
             "manual"
         }
     )?;
-    if kept(package, &keep) {
-        outln!("  Kept by system package policy")?;
-    }
-    if package.protected || package.held {
-        outln!("  Debian system protection or hold")?;
+    if let Some(reason) = package.refusal(&policy, Intent::Automatic) {
+        outln!("  Kept [{reason}]")?;
     }
     graph.explain(id)?;
     Ok(())
@@ -770,12 +752,20 @@ mod tests {
         let graph = Graph::read(&text, "amd64")?;
         let automatic = HashSet::from(["toolkit", "lib-foo", "lib-bar"]);
         assert_eq!(
-            graph.unreachable(&automatic, &HashSet::new(), "amd64"),
+            graph.unreachable(&Policy::without_kernels(
+                &HashSet::new(),
+                &automatic,
+                "amd64"
+            )),
             ["lib-bar:amd64", "lib-foo:amd64"]
         );
         assert!(
             graph
-                .unreachable(&automatic, &HashSet::from(["lib-foo"]), "amd64")
+                .unreachable(&Policy::without_kernels(
+                    &HashSet::from(["lib-foo"]),
+                    &automatic,
+                    "amd64"
+                ))
                 .is_empty()
         );
         Ok(())
@@ -792,6 +782,7 @@ mod tests {
             native: "amd64".to_owned(),
             policy: String::new(),
             automatic: "aa-lib".to_owned(),
+            kernels: Kernels::default(),
         };
         assert_eq!(
             listed(&snapshot, None)?,
@@ -824,7 +815,11 @@ mod tests {
         let automatic = HashSet::from(["lib-leaf", "aa-deep", "lib-shared", "lib-old", "lib-keep"]);
         let keep = HashSet::from(["lib-keep"]);
         let desktop = graph.find("desktop")?;
-        let preview = graph.removal(&[desktop], &automatic, &keep, "amd64", false)?;
+        let preview = graph.removal(
+            &[desktop],
+            &Policy::without_kernels(&keep, &automatic, "amd64"),
+            false,
+        )?;
         assert_eq!(
             preview
                 .batch
@@ -841,7 +836,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["aa-deep:amd64", "lib-leaf:amd64"]
         );
-        let cleanup = graph.removal(&[desktop], &automatic, &keep, "amd64", true)?;
+        let cleanup = graph.removal(
+            &[desktop],
+            &Policy::without_kernels(&keep, &automatic, "amd64"),
+            true,
+        )?;
         assert_eq!(
             cleanup
                 .batch
@@ -864,7 +863,7 @@ mod tests {
         let graph = Graph::read(&text, "amd64")?;
         let automatic = HashSet::from(["lib-leaf", "aa-deep", "lib-old", "lib-shared", "lib-keep"]);
         let keep = HashSet::from(["lib-keep"]);
-        let plan = graph.autoremove(&automatic, &keep, "amd64")?;
+        let plan = graph.autoremove(&Policy::without_kernels(&keep, &automatic, "amd64"))?;
         assert!(plan.targets.is_empty());
         assert!(plan.candidates.is_empty());
         assert!(plan.impacts.is_empty());
@@ -879,6 +878,68 @@ mod tests {
     }
 
     #[test]
+    fn kernel_protection_keeps_the_running_image_and_newest_complete_backup() -> Result<()> {
+        let work = crate::Scratch::new(&std::env::temp_dir())?;
+        fs::create_dir(work.path.join("boot"))?;
+        let images = [
+            "6.1.9-amd64",
+            "6.1.10-amd64",
+            "6.1.11-amd64",
+            "6.1.12-amd64",
+        ];
+        let mut status = String::new();
+        for release in images {
+            let version = release.split_once('-').unwrap().0;
+            status.push_str(
+                &record(&format!("linux-image-{release}"), "")
+                    .replace("Version: 2", &format!("Version: {version}")),
+            );
+            fs::write(work.path.join(format!("boot/vmlinuz-{release}")), b"image")?;
+            if release != "6.1.12-amd64" {
+                fs::write(
+                    work.path.join(format!("boot/initrd.img-{release}")),
+                    b"initrd",
+                )?;
+            }
+        }
+        let mut snapshot = Snapshot {
+            kernels: Kernels::detect(&work.path, &status, "amd64", Some("6.1.9-amd64"))?,
+            status,
+            native: "amd64".into(),
+            policy: String::new(),
+            automatic: images
+                .map(|release| format!("linux-image-{release}"))
+                .join("\n"),
+        };
+        let plan = snapshot.autoremove()?;
+        assert_eq!(
+            plan.batch
+                .iter()
+                .map(InstalledPackage::key)
+                .collect::<Vec<_>>(),
+            ["linux-image-6.1.10-amd64:amd64"]
+        );
+        for reason in ["running kernel", "backup kernel", "boot files are complete"] {
+            assert!(
+                plan.retained_kernels
+                    .iter()
+                    .any(|note| note.contains(reason))
+            );
+        }
+        let error = snapshot
+            .removal(&["linux-image-6.1.11-amd64"], false, false)
+            .err()
+            .expect("backup is protected");
+        assert!(error.to_string().contains("backup kernel"));
+        let before = snapshot.kernels.binding("");
+        snapshot.kernels =
+            Kernels::detect(&work.path, &snapshot.status, "amd64", Some("wsl-kernel"))?;
+        assert!(snapshot.autoremove()?.batch.is_empty());
+        assert_ne!(before, snapshot.kernels.binding(""));
+        Ok(())
+    }
+
+    #[test]
     fn removal_orders_several_targets_before_their_dependencies() -> Result<()> {
         let text = record("app", "Depends: lib")
             + &record("lib", "Description: library")
@@ -889,9 +950,7 @@ mod tests {
         let other = graph.find("other")?;
         let plan = graph.removal(
             &[app, other, lib],
-            &HashSet::new(),
-            &HashSet::new(),
-            "amd64",
+            &Policy::without_kernels(&HashSet::new(), &HashSet::new(), "amd64"),
             false,
         )?;
         assert_eq!(plan.targets.len(), 3);
@@ -914,11 +973,19 @@ mod tests {
         let graph = Graph::read(&text, "amd64")?;
         let automatic = HashSet::from(["helper", "tool", "other"]);
         assert_eq!(
-            graph.unreachable(&automatic, &HashSet::new(), "amd64"),
+            graph.unreachable(&Policy::without_kernels(
+                &HashSet::new(),
+                &automatic,
+                "amd64"
+            )),
             ["helper:amd64", "other:amd64", "tool:amd64"]
         );
         let helper = graph.find("helper")?;
-        let plan = graph.removal(&[helper], &automatic, &HashSet::new(), "amd64", false)?;
+        let plan = graph.removal(
+            &[helper],
+            &Policy::without_kernels(&HashSet::new(), &automatic, "amd64"),
+            false,
+        )?;
         assert!(
             plan.impacts
                 .iter()
@@ -930,7 +997,11 @@ mod tests {
         let graph = Graph::read(&recommended, "amd64")?;
         assert!(
             graph
-                .unreachable(&HashSet::from(["helper"]), &HashSet::new(), "amd64")
+                .unreachable(&Policy::without_kernels(
+                    &HashSet::new(),
+                    &HashSet::from(["helper"]),
+                    "amd64"
+                ))
                 .is_empty()
         );
         Ok(())
@@ -945,9 +1016,7 @@ mod tests {
         let lib_first = graph.find("lib-first")?;
         let plan = graph.removal(
             &[lib_first],
-            &HashSet::new(),
-            &HashSet::new(),
-            "amd64",
+            &Policy::without_kernels(&HashSet::new(), &HashSet::new(), "amd64"),
             true,
         )?;
         assert_eq!(plan.batch.len(), 1);
@@ -961,9 +1030,7 @@ mod tests {
         let error = graph
             .removal(
                 &[lib_first],
-                &HashSet::new(),
-                &HashSet::new(),
-                "amd64",
+                &Policy::without_kernels(&HashSet::new(), &HashSet::new(), "amd64"),
                 false,
             )
             .err()

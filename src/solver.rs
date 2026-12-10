@@ -6,8 +6,8 @@ use crate::control::{
     Atom, Record, arch_matches, field, package_records, records, split_package, version_cmp,
 };
 use crate::policy::{Policy, compare};
+use crate::removal_policy::{Intent, Policy as RemovalPolicy, protected};
 use crate::repo::{Archive, IndexSource};
-use crate::system::is_automatic;
 
 #[path = "solver_catalog.rs"]
 mod catalog;
@@ -15,6 +15,7 @@ mod catalog;
 type PackageId = usize;
 const MAX_DECISIONS: usize = 256;
 const MAX_ATTEMPTS: usize = 25_000;
+const MAX_JOINT_TARGETS: usize = 8;
 const REMOVAL_BATCH: PackageId = PackageId::MAX;
 
 pub struct Package {
@@ -77,11 +78,7 @@ impl Package {
             state: LocalState::Configured,
             archive,
             priority,
-            protected: record.get("Essential") == Some(&"yes")
-                || record.get("Protected") == Some(&"yes")
-                || record
-                    .get("Priority")
-                    .is_some_and(|priority| matches!(*priority, "required" | "important")),
+            protected: protected(record, Intent::Automatic),
             slot: 0,
         })
     }
@@ -152,6 +149,7 @@ pub struct Plan {
     pub kept_back: Vec<PackageId>,
     /// Why a package was left at its installed version, when known.
     pub kept_back_reasons: HashMap<PackageId, String>,
+    pub retained_kernels: Vec<String>,
 }
 
 pub struct Solver {
@@ -201,22 +199,26 @@ impl Selection<'_> {
         }
     }
 
-    fn choose(&mut self, slot: usize, id: PackageId, reason: &str) -> Option<PackageId> {
+    fn choose(
+        &mut self,
+        slot: usize,
+        id: PackageId,
+        reason: &str,
+    ) -> (Option<PackageId>, Option<String>) {
         let previous = self.selected[slot].replace(id);
         if previous.is_none() {
             self.active.push(slot);
         }
-        self.reasons[slot] = Some(reason.to_owned());
-        previous
+        (previous, self.reasons[slot].replace(reason.to_owned()))
     }
 
-    fn undo(&mut self, slot: usize, previous: Option<PackageId>) {
+    fn undo(&mut self, slot: usize, (previous, reason): (Option<PackageId>, Option<String>)) {
         if previous.is_none() {
             debug_assert_eq!(self.active.last(), Some(&slot));
             self.active.pop();
         }
         self.selected[slot] = previous;
-        self.reasons[slot] = None;
+        self.reasons[slot] = reason;
     }
 
     fn remove(&mut self, slot: usize, id: PackageId) {
@@ -248,8 +250,52 @@ struct Target {
 
 enum Outcome {
     Planned(Schedule),
-    Blocked(String),
+    Blocked(Blocker),
     Limited(String),
+}
+
+impl Outcome {
+    fn diagnostic(self) -> String {
+        match self {
+            Self::Blocked(reason) => reason.to_string(),
+            Self::Limited(reason) => reason,
+            Self::Planned(_) => unreachable!("a completed plan has no failure diagnostic"),
+        }
+    }
+}
+
+enum Blocker {
+    Dependencies(String),
+    Ordering(String),
+}
+
+impl Blocker {
+    fn remember(last: &mut Option<Self>, next: Self) {
+        if !matches!(last, Some(Self::Ordering(_))) || matches!(next, Self::Ordering(_)) {
+            *last = Some(next);
+        }
+    }
+
+    fn prepend(&mut self, context: &str) {
+        let (Self::Dependencies(reason) | Self::Ordering(reason)) = self;
+        if reason != context {
+            *reason = format!("{context} -> {reason}");
+        }
+    }
+
+    fn held(&mut self, names: &[String]) {
+        let (Self::Dependencies(reason) | Self::Ordering(reason)) = self;
+        reason.push_str(&format!(" (on hold: {})", names.join(", ")));
+    }
+}
+
+impl std::fmt::Display for Blocker {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dependencies(reason) => write!(output, "dependency conflict: {reason}"),
+            Self::Ordering(reason) => write!(output, "no supported dpkg ordering: {reason}"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -841,10 +887,9 @@ impl Solver {
 
     fn satisfy(&mut self, selection: &mut Selection<'_>, depth: usize) -> Result<Outcome> {
         let Some(issue) = self.validate(selection)? else {
-            return Ok(match self.schedule(selection) {
-                Ok(stages) => Outcome::Planned(stages),
-                Err(error) => Outcome::Blocked(error.to_string()),
-            });
+            return Ok(self
+                .schedule(selection, MAX_ATTEMPTS)
+                .unwrap_or_else(|error| Outcome::Blocked(Blocker::Ordering(error.to_string()))));
         };
         if depth >= MAX_DECISIONS || self.attempts >= MAX_ATTEMPTS {
             return Ok(Outcome::Limited(format!(
@@ -865,7 +910,7 @@ impl Solver {
             let previous = selection.choose(slot, id, &issue.reason);
             match self.satisfy(selection, depth + 1)? {
                 planned @ Outcome::Planned(_) => return Ok(planned),
-                Outcome::Blocked(reason) => last = Some(reason),
+                Outcome::Blocked(reason) => Blocker::remember(&mut last, reason),
                 limited @ Outcome::Limited(_) => return Ok(limited),
             }
             selection.undo(slot, previous);
@@ -882,7 +927,7 @@ impl Solver {
             selection.remove(slot, id);
             match self.satisfy(selection, depth + 1)? {
                 planned @ Outcome::Planned(_) => return Ok(planned),
-                Outcome::Blocked(reason) => last = Some(reason),
+                Outcome::Blocked(reason) => Blocker::remember(&mut last, reason),
                 limited @ Outcome::Limited(_) => return Ok(limited),
             }
             selection.restore(slot, id);
@@ -891,7 +936,7 @@ impl Solver {
             // Nothing can satisfy this recommendation, so leave it out.
             if self.attempts >= MAX_ATTEMPTS {
                 return Ok(Outcome::Limited(format!(
-                    "removal search limit reached: {}",
+                    "dependency resolution exceeded the search limit while checking {}",
                     issue.reason
                 )));
             }
@@ -901,19 +946,15 @@ impl Solver {
             selection.skipped_recommends.remove(&marker);
             return Ok(outcome);
         }
-        let mut reason = match last {
-            Some(reason) if reason != issue.reason => {
-                format!("{}; blocked by {reason}", issue.reason)
-            }
-            _ => issue.reason,
-        };
+        let mut reason = last.unwrap_or_else(|| Blocker::Dependencies(issue.reason.clone()));
+        reason.prepend(&issue.reason);
         if !issue.held.is_empty() {
             let names: Vec<_> = issue
                 .held
                 .into_iter()
                 .map(|id| self.packages[id].label())
                 .collect();
-            reason.push_str(&format!(" (on hold: {})", names.join(", ")));
+            reason.held(&names);
         }
         Ok(Outcome::Blocked(reason))
     }
@@ -1014,7 +1055,7 @@ impl Solver {
         let Some((target, rest)) = targets.split_first() else {
             return self.satisfy(selection, depth);
         };
-        let mut last = String::new();
+        let mut last = None;
         for &id in &target.versions {
             self.attempts += 1;
             if self.attempts > MAX_ATTEMPTS {
@@ -1026,12 +1067,14 @@ impl Solver {
             let previous = selection.choose(target.slot, id, "explicit request");
             match self.choose_installs(rest, selection, depth + 1)? {
                 planned @ Outcome::Planned(_) => return Ok(planned),
-                Outcome::Blocked(reason) => last = reason,
+                Outcome::Blocked(reason) => Blocker::remember(&mut last, reason),
                 limited @ Outcome::Limited(_) => return Ok(limited),
             }
             selection.undo(target.slot, previous);
         }
-        Ok(Outcome::Blocked(last))
+        Ok(Outcome::Blocked(last.unwrap_or_else(|| {
+            Blocker::Dependencies("no eligible install versions".to_owned())
+        })))
     }
 
     fn plan(&self, selection: &Selection<'_>, targets: Vec<PackageId>, schedule: Schedule) -> Plan {
@@ -1049,6 +1092,7 @@ impl Solver {
             remove_after: schedule.remove_after,
             kept_back: Vec::new(),
             kept_back_reasons: HashMap::new(),
+            retained_kernels: Vec::new(),
         }
     }
 
@@ -1119,34 +1163,38 @@ impl Solver {
         targets: &[Target],
         selection: &mut Selection<'_>,
         depth: usize,
+        system: bool,
     ) -> Result<Outcome> {
         let Some((target, rest)) = targets.split_first() else {
             return self.satisfy(selection, depth);
         };
-        let mut last = String::new();
+        let mut last = None;
         for &id in &target.versions {
             self.attempts += 1;
             if self.attempts > MAX_ATTEMPTS {
-                return Err(format!(
+                return Ok(Outcome::Limited(format!(
                     "upgrade resolution exceeded the search limit while selecting {}",
                     self.packages[id].label()
-                )
-                .into());
+                )));
             }
-            let reason = if selection.selected[target.slot] == Some(id) {
+            let reason = if system {
+                "system upgrade"
+            } else if selection.selected[target.slot] == Some(id) {
                 "requested upgrade, no newer version in the supported indexes"
             } else {
                 "requested upgrade"
             };
             let previous = selection.choose(target.slot, id, reason);
-            match self.choose_upgrades(rest, selection, depth + 1)? {
+            match self.choose_upgrades(rest, selection, depth + 1, system)? {
                 planned @ Outcome::Planned(_) => return Ok(planned),
-                Outcome::Blocked(reason) => last = reason,
+                Outcome::Blocked(reason) => Blocker::remember(&mut last, reason),
                 limited @ Outcome::Limited(_) => return Ok(limited),
             }
             selection.undo(target.slot, previous);
         }
-        Ok(Outcome::Blocked(last))
+        Ok(Outcome::Blocked(last.unwrap_or_else(|| {
+            Blocker::Dependencies("no eligible upgrade versions".to_owned())
+        })))
     }
 
     pub fn upgrade(&mut self, requests: &[&str]) -> Result<Plan> {
@@ -1167,7 +1215,7 @@ impl Solver {
             targets.push(target);
         }
         let mut selection = Selection::new(&self.slots);
-        let stages = match self.choose_upgrades(&targets, &mut selection, 0)? {
+        let stages = match self.choose_upgrades(&targets, &mut selection, 0, false)? {
             Outcome::Planned(stages) => stages,
             Outcome::Limited(reason) => return Err(reason.into()),
             Outcome::Blocked(reason) => {
@@ -1199,23 +1247,22 @@ impl Solver {
         }
     }
 
-    pub fn full_upgrade(
-        &mut self,
-        keep: &HashSet<&str>,
-        automatic: &HashSet<&str>,
-        allow_remove: bool,
-    ) -> Result<Plan> {
+    pub fn full_upgrade(&mut self, policy: &RemovalPolicy<'_>, allow_remove: bool) -> Result<Plan> {
         self.prepare();
         let mut removable = Vec::new();
         if allow_remove {
             removable.resize(self.packages.len(), false);
             for id in self.slots.iter().filter_map(|slot| slot.installed) {
                 let package = &self.packages[id];
-                removable[id] = !package.held
-                    && !package.protected
-                    && !keep.contains(package.name.as_str())
-                    && !keep.contains(format!("{}:{}", package.name, package.arch).as_str())
-                    && is_automatic(&package.name, &package.arch, automatic, &self.native);
+                removable[id] = policy
+                    .refusal(
+                        &package.name,
+                        &package.arch,
+                        package.held,
+                        package.protected,
+                        Intent::Automatic,
+                    )
+                    .is_none();
             }
         }
         let mut candidates = Vec::new();
@@ -1280,9 +1327,25 @@ impl Solver {
             let mut outcome = self.satisfy(&mut trial, 0)?;
             attempts += self.attempts;
             if !matches!(outcome, Outcome::Planned(_))
+                && (2..=MAX_JOINT_TARGETS).contains(&batch.len())
+                && batch.iter().any(|target| target.versions.len() > 1)
+                && batch
+                    .iter()
+                    .all(|target| selection.selected[target.slot].is_some())
+            {
+                trial = selection.clone();
+                self.attempts = 0;
+                outcome = self.choose_upgrades(batch, &mut trial, 0, true)?;
+                attempts += self.attempts;
+            }
+            if !matches!(outcome, Outcome::Planned(_))
                 && let [target] = batch
             {
+                let mut limit = None;
                 for &id in &target.versions[1..] {
+                    if let Outcome::Limited(reason) = &outcome {
+                        limit = Some(reason.clone());
+                    }
                     trial = selection.clone();
                     if trial.selected[target.slot].is_none() {
                         break;
@@ -1295,16 +1358,21 @@ impl Solver {
                         break;
                     }
                 }
+                if let Some(reason) = limit
+                    && matches!(outcome, Outcome::Blocked(_))
+                {
+                    outcome = Outcome::Limited(reason);
+                }
             }
             match outcome {
                 Outcome::Planned(next) => {
                     stages = next;
                     selection = trial;
                 }
-                Outcome::Blocked(reason) | Outcome::Limited(reason) => {
+                failed => {
                     if let [target] = batch {
                         if let Some(installed) = self.slots[target.slot].installed {
-                            kept_back_reasons.insert(installed, reason);
+                            kept_back_reasons.insert(installed, failed.diagnostic());
                         }
                     } else {
                         let (first, second) = batch.split_at(batch.len() / 2);
@@ -1328,6 +1396,7 @@ impl Solver {
         let mut plan = self.plan(&selection, targets, stages);
         plan.kept_back = kept_back;
         plan.kept_back_reasons = kept_back_reasons;
+        plan.retained_kernels = policy.kernels.notes().collect();
         Ok(plan)
     }
 
@@ -1349,9 +1418,11 @@ impl Solver {
         selection.choose(package.slot, id, "explicit local archive");
         match self.satisfy(&mut selection, 1)? {
             Outcome::Planned(stages) => Ok(self.plan(&selection, vec![id], stages)),
-            Outcome::Blocked(reason) | Outcome::Limited(reason) => {
-                Err(format!("no install plan for local {target}: {reason}").into())
-            }
+            failed => Err(format!(
+                "no install plan for local {target}: {}",
+                failed.diagnostic()
+            )
+            .into()),
         }
     }
 
@@ -1405,7 +1476,7 @@ impl Solver {
                     selection = trial;
                     schedule = stages;
                 }
-                Outcome::Blocked(reason) | Outcome::Limited(reason) => blocked.push((id, reason)),
+                failed => blocked.push((id, failed.diagnostic())),
             }
         }
         let mut diagnostics = Vec::new();
@@ -1438,7 +1509,7 @@ impl Solver {
         }))
     }
 
-    fn schedule(&mut self, selection: &Selection<'_>) -> Result<Schedule> {
+    fn schedule(&mut self, selection: &Selection<'_>, max_attempts: usize) -> Result<Outcome> {
         let installed: Vec<_> = self
             .slots
             .iter()
@@ -1581,11 +1652,20 @@ impl Solver {
             }
         }
         let mut indices = vec![0; alternatives.len()];
-        let mut result = schedule_stages(&changes, &edges);
-        for _ in 1..MAX_ATTEMPTS {
-            if result.is_ok() {
-                break;
+        let label = |id: PackageId| {
+            if id == REMOVAL_BATCH {
+                "removal batch".to_owned()
+            } else {
+                self.packages[id].label()
             }
+        };
+        let mut attempts = 0;
+        let combined = loop {
+            attempts += 1;
+            let (package, dependency) = match schedule_stages(&changes, &edges) {
+                Ok(stages) => break stages,
+                Err(cycle) => cycle,
+            };
             let mut advanced = false;
             for ((node, edge, providers), index) in alternatives.iter().zip(&mut indices).rev() {
                 *index += 1;
@@ -1599,15 +1679,20 @@ impl Solver {
                 break;
             }
             if !advanced {
-                break;
+                return Ok(Outcome::Blocked(Blocker::Ordering(format!(
+                    "{} and {} form a Pre-Depends or replacement ordering cycle",
+                    label(package),
+                    label(dependency)
+                ))));
             }
-            result = schedule_stages(&changes, &edges);
-        }
-        let combined = result.map_err(|(package, dependency)| {
-            let label = |id: PackageId| if id == REMOVAL_BATCH { "removal batch".to_owned() } else { self.packages[id].label() };
-            format!("no supported dpkg ordering: {} and {} form a Pre-Depends or replacement ordering cycle",
-                label(package), label(dependency))
-        })?;
+            if attempts >= max_attempts {
+                return Ok(Outcome::Limited(format!(
+                    "dpkg ordering exceeded the search limit while checking {} and {}",
+                    label(package),
+                    label(dependency)
+                )));
+            }
+        };
         let mut schedule = Schedule::default();
         for mut stage in combined {
             if let Some(marker) = stage.iter().position(|&id| id == REMOVAL_BATCH) {
@@ -1618,7 +1703,7 @@ impl Solver {
                 schedule.stages.push(stage);
             }
         }
-        Ok(schedule)
+        Ok(Outcome::Planned(schedule))
     }
 }
 
@@ -2157,7 +2242,10 @@ mod tests {
         let index =
             phased_available("aa-live", "3", percentage - 1) + &available("aa-other", "3", "");
         solver.add_index(&index, "trixie", MIRROR)?;
-        let plan = solver.full_upgrade(&HashSet::new(), &HashSet::new(), false)?;
+        let plan = solver.full_upgrade(
+            &RemovalPolicy::without_kernels(&HashSet::new(), &HashSet::new(), "amd64"),
+            false,
+        )?;
         assert_eq!(names(&solver, &plan), [["aa-other:amd64=3"]]);
         assert_eq!(
             plan.kept_back
@@ -2238,6 +2326,17 @@ mod tests {
         ) + &available("aa-prep", "1", "Depends: aa-app")
             + &available("bb-prep", "1", "");
         solver.add_index(&index, "trixie", MIRROR)?;
+        solver.prepare();
+        let mut selection = Selection::new(&solver.slots);
+        for name in ["aa-app", "aa-prep", "bb-prep"] {
+            let target = solver.install_target(name)?;
+            selection.choose(target.slot, target.versions[0], "test target");
+        }
+        assert!(solver.validate(&selection)?.is_none());
+        assert!(matches!(
+            solver.schedule(&selection, 1)?,
+            Outcome::Limited(reason) if reason.starts_with("dpkg ordering exceeded the search limit")
+        ));
         let plan = solver.solve("aa-app")?;
         let stages = names(&solver, &plan);
         assert_eq!(stages[0], ["bb-prep:amd64=1"]);
@@ -2254,26 +2353,72 @@ mod tests {
             available("aa-app", "2", "Conflicts: bb-old") + &available("cc-independent", "2", "");
         let mut solver = Solver::new("amd64", &status)?;
         solver.add_index(&index, "trixie", MIRROR)?;
-        let manual = solver.full_upgrade(&HashSet::new(), &HashSet::new(), true)?;
+        let manual = solver.full_upgrade(
+            &RemovalPolicy::without_kernels(&HashSet::new(), &HashSet::new(), "amd64"),
+            true,
+        )?;
         assert!(manual.removals.is_empty());
         assert_eq!(solver.packages[manual.kept_back[0]].name, "aa-app");
         assert_eq!(solver.packages[manual.targets[0]].name, "cc-independent");
         assert_eq!(
             manual.kept_back_reasons[&manual.kept_back[0]],
-            "aa-app:amd64=2 conflicts with or breaks bb-old:all=1"
+            "dependency conflict: aa-app:amd64=2 conflicts with or breaks bb-old:all=1"
         );
 
         let automatic = HashSet::from(["bb-old"]);
-        let full = solver.full_upgrade(&HashSet::new(), &automatic, true)?;
+        let full = solver.full_upgrade(
+            &RemovalPolicy::without_kernels(&HashSet::new(), &automatic, "amd64"),
+            true,
+        )?;
         assert_eq!(solver.packages[full.removals[0]].name, "bb-old");
         assert_eq!(full.targets.len(), 2);
-        let safe = solver.full_upgrade(&HashSet::new(), &automatic, false)?;
+        let safe = solver.full_upgrade(
+            &RemovalPolicy::without_kernels(&HashSet::new(), &automatic, "amd64"),
+            false,
+        )?;
         assert!(safe.removals.is_empty());
         assert_eq!(solver.packages[safe.kept_back[0]].name, "aa-app");
         assert_eq!(solver.packages[safe.targets[0]].name, "cc-independent");
-        let protected = solver.full_upgrade(&HashSet::from(["bb-old:all"]), &automatic, true)?;
+        let protected = solver.full_upgrade(
+            &RemovalPolicy::without_kernels(&HashSet::from(["bb-old:all"]), &automatic, "amd64"),
+            true,
+        )?;
         assert!(protected.removals.is_empty());
         assert_eq!(solver.packages[protected.kept_back[0]].name, "aa-app");
+        Ok(())
+    }
+
+    #[test]
+    fn full_upgrade_keeps_an_automatic_running_kernel_when_it_conflicts() -> Result<()> {
+        let kernel = "linux-image-6.12-amd64";
+        let status = installed("aa-app", "") + &installed(kernel, "");
+        let kernels = crate::removal_policy::Kernels::detect(
+            std::path::Path::new("/"),
+            &status,
+            "amd64",
+            Some("6.12-amd64"),
+        )?;
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(
+            &available("aa-app", "2", "Conflicts: linux-image-6.12-amd64"),
+            "trixie",
+            MIRROR,
+        )?;
+        let plan = solver.full_upgrade(
+            &RemovalPolicy {
+                keep: &HashSet::new(),
+                automatic: &HashSet::from([kernel]),
+                native: "amd64",
+                kernels: &kernels,
+            },
+            true,
+        )?;
+        assert!(plan.removals.is_empty());
+        assert_eq!(plan.kept_back.len(), 1);
+        assert_eq!(
+            plan.retained_kernels,
+            ["linux-image-6.12-amd64:amd64 [running kernel]"]
+        );
         Ok(())
     }
 
@@ -2286,13 +2431,133 @@ mod tests {
             + &available("dd-new", "1", "");
         let mut solver = Solver::new("amd64", &status)?;
         solver.add_index(&index, "trixie", MIRROR)?;
-        let plan = solver.full_upgrade(&HashSet::new(), &HashSet::from(["bb-old"]), true)?;
+        let plan = solver.full_upgrade(
+            &RemovalPolicy::without_kernels(&HashSet::new(), &HashSet::from(["bb-old"]), "amd64"),
+            true,
+        )?;
         assert_eq!(plan.remove_after, 1);
         assert_eq!(solver.packages[plan.removals[0]].name, "bb-old");
         assert_eq!(
             names(&solver, &plan),
             [vec!["dd-new:amd64=1"], vec!["aa-app:amd64=2"]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn full_upgrade_finds_a_feasible_joint_upgrade_below_the_latest_version() -> Result<()> {
+        let status = installed("aa-app", "") + &installed("zz-lib", "");
+        let index = available("aa-app", "3", "Depends: zz-lib (= 1)")
+            + &available("aa-app", "2", "Depends: zz-lib (= 2)")
+            + &available("zz-lib", "2", "Depends: aa-app (= 2)");
+        let solutions: Vec<_> = (1..=3)
+            .flat_map(|app| (1..=2).map(move |lib| (app, lib)))
+            .filter(|&(app, lib)| {
+                let app_accepts = match app {
+                    2 => lib == 2,
+                    3 => lib == 1,
+                    _ => true,
+                };
+                let lib_accepts = lib == 1 || app == 2;
+                app > 1 && lib > 1 && app_accepts && lib_accepts
+            })
+            .collect();
+        assert_eq!(solutions, [(2, 2)]);
+
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let empty = HashSet::new();
+        let policy = RemovalPolicy::without_kernels(&empty, &empty, "amd64");
+        let plan = solver.full_upgrade(&policy, true)?;
+        assert!(plan.kept_back.is_empty());
+        assert!(plan.removals.is_empty());
+        assert_eq!(
+            plan.targets
+                .iter()
+                .map(|&id| solver.packages[id].label())
+                .collect::<Vec<_>>(),
+            ["aa-app:amd64=2", "zz-lib:amd64=2"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_provider_choices_agree_with_exhaustive_search() -> Result<()> {
+        for first in 1..=2 {
+            for second in 1..=2 {
+                for blocked in 0..4 {
+                    let versions = [first, second];
+                    let feasible = (1..4).any(|chosen| {
+                        chosen & blocked == 0
+                            && versions
+                                .iter()
+                                .enumerate()
+                                .any(|(item, &version)| chosen & (1 << item) != 0 && version >= 2)
+                    });
+                    let relation = |version, bit| {
+                        let conflict = if blocked & bit != 0 {
+                            "\nConflicts: aa-guard"
+                        } else {
+                            ""
+                        };
+                        format!("Provides: aa-feature (= {version}){conflict}")
+                    };
+                    let mut solver = Solver::new("amd64", &installed("aa-guard", ""))?;
+                    let index = available("aa-app", "1", "Depends: aa-feature (>= 2)")
+                        + &available("bb-first", "1", &relation(first, 1))
+                        + &available("cc-second", "1", &relation(second, 2));
+                    solver.add_index(&index, "trixie", MIRROR)?;
+                    match solver.solve("aa-app") {
+                        Ok(plan) => {
+                            assert!(feasible && plan.removals.is_empty());
+                            assert!(plan.stages.iter().flatten().any(|&id| {
+                                match solver.packages[id].name.as_str() {
+                                    "bb-first" => first >= 2 && blocked & 1 == 0,
+                                    "cc-second" => second >= 2 && blocked & 2 == 0,
+                                    _ => false,
+                                }
+                            }));
+                        }
+                        Err(error) => {
+                            assert!(!feasible);
+                            assert!(error.to_string().contains("dependency conflict:"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_missing_dependencies_pre_depends_cycles_and_search_limits() -> Result<()> {
+        let mut solver = Solver::new("amd64", "")?;
+        solver.add_index(
+            &(available("aa-cycle", "1", "Pre-Depends: bb-cycle")
+                + &available("bb-cycle", "1", "Pre-Depends: aa-cycle")
+                + &available("aa-missing", "1", "Depends: zz-absent")),
+            "trixie",
+            MIRROR,
+        )?;
+        let ordering = solver
+            .solve("aa-cycle")
+            .err()
+            .expect("the cycle cannot be ordered");
+        assert!(ordering.to_string().contains("no supported dpkg ordering:"));
+        assert!(ordering.to_string().contains("Pre-Depends"));
+        let conflict = solver
+            .solve("aa-missing")
+            .err()
+            .expect("the dependency is absent");
+        assert!(conflict.to_string().contains("dependency conflict:"));
+        assert!(conflict.to_string().contains("zz-absent"));
+
+        let mut selection = Selection::new(&solver.slots);
+        let target = solver.install_target("aa-cycle")?;
+        selection.choose(target.slot, target.versions[0], "test target");
+        solver.attempts = MAX_ATTEMPTS;
+        let outcome = solver.satisfy(&mut selection, 0)?;
+        assert!(matches!(outcome, Outcome::Limited(ref reason) if reason.contains("bb-cycle")));
         Ok(())
     }
 

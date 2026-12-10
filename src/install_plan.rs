@@ -343,6 +343,9 @@ pub fn render(
     if !plan.removals.is_empty() {
         writeln!(&mut document, "remove-after-stage\t{}", plan.remove_after)?;
     }
+    for kernel in &plan.retained_kernels {
+        writeln!(&mut document, "keep-kernel\t{kernel}")?;
+    }
     for &id in &plan.removals {
         writeln!(&mut document, "remove\t{}", solver.packages[id].label())?;
     }

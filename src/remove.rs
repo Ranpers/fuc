@@ -127,6 +127,9 @@ impl<'a> Request<'a> {
         for impact in &plan.impacts {
             writeln!(&mut document, "impact\t{impact}")?;
         }
+        for kernel in &plan.retained_kernels {
+            writeln!(&mut document, "keep-kernel\t{kernel}")?;
+        }
         plan_file::check_size(&document)?;
         Ok(Removal {
             snapshot,
@@ -159,7 +162,7 @@ impl Binding {
             native: snapshot.native.clone(),
             status_sha256: hash(&snapshot.status)?,
             automatic_sha256: hash(&snapshot.automatic)?,
-            keep_sha256: hash(&snapshot.policy)?,
+            keep_sha256: hash(&snapshot.kernels.binding(&snapshot.policy))?,
         })
     }
 
@@ -176,7 +179,11 @@ impl Binding {
                 &self.automatic_sha256,
                 &current.automatic_sha256,
             ),
-            ("keep policy", &self.keep_sha256, &current.keep_sha256),
+            (
+                "keep policy or kernel protection",
+                &self.keep_sha256,
+                &current.keep_sha256,
+            ),
         ] {
             if expected != actual {
                 return Err(format!(
@@ -207,6 +214,9 @@ impl Removal {
     }
 
     fn print(&self) -> Result<()> {
+        for kernel in &self.plan.retained_kernels {
+            outln!("Keep {kernel}")?;
+        }
         if self.plan.batch.is_empty() {
             if matches!(
                 self.operation,
