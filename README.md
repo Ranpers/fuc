@@ -117,6 +117,8 @@ fuc records the newest signed Release date it has accepted for each source in `r
 
 Queries and repository-backed install previews reuse derived indexes from the current cache snapshot. Changes to the source indexes, watermark, keys, pins, or Release validity cause fuc to verify and rebuild them. Applying a package plan rebuilds it from the signed indexes before invoking dpkg.
 
+For `show`, `depends`, and `policy`, fuc reads one shard selected by package name. Uncompressed control paragraphs are read at their original offsets in the repository bundle. The first query after a cache change may rebuild the index. `download` verifies the signed repository indexes and the selected `.deb` before writing the output file.
+
 To add a third-party repository, save a deb822 file such as `/etc/fuc/sources.list.d/example.sources`. Point `Signed-By` to the public key published by the repository operator.
 
 ```deb822

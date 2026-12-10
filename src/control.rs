@@ -6,27 +6,49 @@ use crate::Result;
 pub type Record<'a> = HashMap<&'a str, &'a str>;
 
 pub fn records(text: &str) -> impl Iterator<Item = Record<'_>> {
-    records_where(text, |_| true, |_| true)
+    text.split("\n\n")
+        .filter_map(|paragraph| record_where(paragraph, |_| true))
 }
 
 pub fn records_named<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = Record<'a>> {
-    records_where(
-        text,
-        move |paragraph| {
-            paragraph.lines().any(|line| {
-                line.strip_prefix("Package:")
-                    .is_some_and(|value| value.trim() == name)
-            })
-        },
-        |_| true,
-    )
+    named_paragraphs(text, name).filter_map(|paragraph| record_where(paragraph, |_| true))
+}
+
+pub fn named_paragraphs<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut previous_end = 0;
+    text.starts_with("Package:")
+        .then_some(0)
+        .into_iter()
+        .chain(
+            text.match_indices("\nPackage:")
+                .map(|(offset, _)| offset + 1),
+        )
+        .filter_map(move |offset| {
+            // Find the enclosing paragraph only for matching Package fields.
+            if offset < previous_end
+                || text[offset + "Package:".len()..].split('\n').next()?.trim() != name
+            {
+                return None;
+            }
+            let start = text[..offset].rfind("\n\n").map_or(0, |index| index + 2);
+            let end = text[offset..]
+                .find("\n\n")
+                .map_or(text.len(), |index| offset + index);
+            previous_end = end;
+            Some(&text[start..end])
+        })
 }
 
 pub fn package_records(text: &str) -> impl Iterator<Item = Record<'_>> {
-    records_where(
-        text,
-        |_| true,
-        |field| {
+    package_paragraphs(text).map(|(_, _, record)| record)
+}
+
+pub fn package_paragraphs(text: &str) -> impl Iterator<Item = (usize, &str, Record<'_>)> {
+    let mut offset = 0;
+    text.split("\n\n").filter_map(move |paragraph| {
+        let start = offset;
+        offset += paragraph.len() + 2;
+        record_where(paragraph, |field| {
             matches!(
                 field,
                 "Package"
@@ -51,37 +73,30 @@ pub fn package_records(text: &str) -> impl Iterator<Item = Record<'_>> {
                     | "Priority"
                     | "Description"
             )
-        },
-    )
+        })
+        .map(|record| (start, paragraph, record))
+    })
 }
 
-fn records_where<'a>(
-    text: &'a str,
-    include: impl Fn(&str) -> bool + 'a,
-    field: impl Fn(&str) -> bool + 'a,
-) -> impl Iterator<Item = Record<'a>> {
-    text.split("\n\n")
-        .filter(move |paragraph| include(paragraph))
-        .filter_map(move |paragraph| {
-            let mut fields = Record::new();
-            let mut current = None;
-            let mut offset = 0;
-            for line in paragraph.split_inclusive('\n') {
-                if !line.starts_with([' ', '\t']) {
-                    if let Some((name, start)) = current.take() {
-                        fields.insert(name, paragraph[start..offset].trim());
-                    }
-                    if let Some((name, _)) = line.split_once(':').filter(|(name, _)| field(name)) {
-                        current = Some((name, offset + name.len() + 1));
-                    }
-                }
-                offset += line.len();
+fn record_where(paragraph: &str, field: impl Fn(&str) -> bool) -> Option<Record<'_>> {
+    let mut fields = Record::new();
+    let mut current = None;
+    let mut offset = 0;
+    for line in paragraph.split_inclusive('\n') {
+        if !line.starts_with([' ', '\t']) {
+            if let Some((name, start)) = current.take() {
+                fields.insert(name, paragraph[start..offset].trim());
             }
-            if let Some((name, start)) = current {
-                fields.insert(name, paragraph[start..].trim());
+            if let Some((name, _)) = line.split_once(':').filter(|(name, _)| field(name)) {
+                current = Some((name, offset + name.len() + 1));
             }
-            (!fields.is_empty()).then_some(fields)
-        })
+        }
+        offset += line.len();
+    }
+    if let Some((name, start)) = current {
+        fields.insert(name, paragraph[start..].trim());
+    }
+    (!fields.is_empty()).then_some(fields)
 }
 
 pub fn field<'a>(record: &Record<'a>, key: &str) -> Result<&'a str> {
@@ -272,6 +287,19 @@ impl<'a> Atom<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_records_handle_exact_names_nonleading_fields_and_continuations() {
+        let text = "Package: jq-extra\nVersion: 9\n\n\
+                    Description: example\n Package: jq\nVersion: 8\n\n\
+                    Version: 3\nPackage:\tjq\nPackage: jq\n\n\
+                    Package: jq\nVersion: 2";
+        let versions: Vec<_> = records_named(text, "jq")
+            .map(|record| record["Version"])
+            .collect();
+        assert_eq!(versions, ["3", "2"]);
+        assert_eq!(records_named(text, "jq-extra").count(), 1);
+    }
 
     #[test]
     fn treats_architecture_all_packages_as_native() {

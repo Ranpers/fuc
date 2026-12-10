@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::control::{arch_matches, field, records, split_package, version_cmp};
 use crate::derived::{Identity, Spec};
 use crate::policy::{Policy, compare};
+use crate::query_shard;
 use crate::repo::{self, INDEX_BUNDLE, ScanValidity};
 use crate::system::STATUS_PATH;
 use crate::{Result, Scratch};
@@ -52,11 +54,14 @@ fn rows(body: &str) -> impl Iterator<Item = Row<'_>> {
     })
 }
 
-fn build_index(
-    cache: &Path,
-    native: &str,
-    policy: &Policy,
-) -> Result<(String, String, ScanValidity)> {
+struct BuiltIndex {
+    body: String,
+    shards: query_shard::Build,
+    bundle: String,
+    validity: ScanValidity,
+}
+
+fn build_index(cache: &Path, native: &str, policy: &Policy) -> Result<BuiltIndex> {
     let watermark = crate::trust::Watermark::load(cache)?;
     let scratch = Scratch::new(&std::env::temp_dir())?;
     let bundle = repo::snapshot_bundle(cache, &scratch.path.join(INDEX_BUNDLE))?;
@@ -71,6 +76,7 @@ fn build_index(
         synopsis: String,
     }
     let mut entries: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+    let mut shards = query_shard::Build::new();
     let validity = repo::visit_indexes(
         &scratch.path,
         &scratch.path,
@@ -78,13 +84,30 @@ fn build_index(
         &watermark,
         &mut |text, source| {
             policy.prepare(text, Some(&source.origin))?;
-            for record in crate::control::package_records(text) {
+            for (offset, paragraph, record) in crate::control::package_paragraphs(text) {
                 let arch = field(&record, "Architecture")?;
+                let name = field(&record, "Package")?;
+                let version = field(&record, "Version")?;
+                let priority = policy.priority(&record, Some(&source.origin), native)?;
+                if priority > 0 {
+                    let length = paragraph.len();
+                    let suite = source.suite;
+                    if let Some(start) = source.bundle_offset {
+                        let position = start + offset as u64;
+                        shards.append(name, format_args!("R\t{name}\t{arch}\t{version}\t{priority}\t{suite}\t{position}\t{length}\n"), "")?;
+                    } else {
+                        shards.append(
+                            name,
+                            format_args!(
+                                "R\t{name}\t{arch}\t{version}\t{priority}\t{suite}\t-\t{length}\n"
+                            ),
+                            paragraph,
+                        )?;
+                    }
+                }
                 if arch != native && arch != "all" {
                     continue;
                 }
-                let name = field(&record, "Package")?;
-                let version = field(&record, "Version")?;
                 let source_name = record
                     .get("Source")
                     .and_then(|value| value.split_whitespace().next())
@@ -93,7 +116,6 @@ fn build_index(
                     .get("Phased-Update-Percentage")
                     .and_then(|value| value.trim().parse::<u32>().ok())
                     .filter(|percentage| *percentage <= 100);
-                let priority = policy.priority(&record, Some(&source.origin), native)?;
                 let versions = entries.entry(name.to_owned()).or_default();
                 if let Some(other) = versions.iter_mut().find(|other| {
                     other.arch == arch
@@ -128,6 +150,7 @@ fn build_index(
     for (name, mut versions) in entries {
         versions.sort_by(|a, b| compare(b.priority, &b.version, a.priority, &a.version));
         for entry in versions {
+            let start = body.len();
             writeln!(
                 &mut body,
                 "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -142,9 +165,36 @@ fn build_index(
                     .map_or_else(|| "-".to_owned(), |value| value.to_string()),
                 entry.synopsis
             )?;
+            shards.append(&name, format_args!("P\t"), &body[start..])?;
         }
     }
-    Ok((body, bundle, validity))
+    Ok(BuiltIndex {
+        body,
+        shards,
+        bundle,
+        validity,
+    })
+}
+
+fn rebuild(
+    cache: &Path,
+    native: &str,
+    policy: &Policy,
+    identity: &Identity<'_>,
+) -> Result<BuiltIndex> {
+    let built = build_index(cache, native, policy)?;
+    identity.check(cache)?;
+    let _ = QUERY_INDEX.write(
+        cache,
+        identity,
+        &built.bundle,
+        built.validity,
+        built.body.as_bytes(),
+    );
+    let _ = built
+        .shards
+        .write(cache, identity, &built.bundle, &built.validity);
+    Ok(built)
 }
 
 fn load(cache: &Path, native: &str, policy: &Policy) -> Result<String> {
@@ -155,15 +205,208 @@ fn load(cache: &Path, native: &str, policy: &Policy) -> Result<String> {
         identity.check(cache)?;
         return Ok(index);
     }
-    let (body, bundle, validity) = build_index(cache, native, policy)?;
-    identity.check(cache)?;
-    let _ = QUERY_INDEX.write(cache, &identity, &bundle, validity, body.as_bytes());
-    Ok(body)
+    Ok(rebuild(cache, native, policy, &identity)?.body)
 }
 
 pub fn warm(cache: &Path) -> Result<()> {
-    load(cache, &repo::native_arch()?, &Policy::load()?)?;
+    let native = repo::native_arch()?;
+    let policy = Policy::load()?;
+    let identity = Identity::read(cache, &native, &policy)?;
+    indexed_shard(cache, &native, &policy, &identity, "")?;
     Ok(())
+}
+
+fn indexed_shard(
+    cache: &Path,
+    native: &str,
+    policy: &Policy,
+    identity: &Identity<'_>,
+    name: &str,
+) -> Result<String> {
+    match query_shard::read(cache, identity, name) {
+        Ok(shard) => Ok(shard),
+        Err(_) => rebuild(cache, native, policy, identity)?.shards.take(name),
+    }
+}
+
+enum Paragraph<'a> {
+    Inline(&'a str),
+    Bundle { offset: u64, length: usize },
+}
+
+struct Located<'a> {
+    arch: &'a str,
+    version: &'a str,
+    priority: i32,
+    suite: &'a str,
+    paragraph: Paragraph<'a>,
+}
+
+#[derive(Default)]
+struct Matches<'a> {
+    policy_rows: String,
+    candidate: Option<Located<'a>>,
+}
+
+fn shard_matches<'a>(
+    mut body: &'a str,
+    name: &str,
+    native: &str,
+    arch: Option<&str>,
+) -> Result<Matches<'a>> {
+    let mut matches = Matches::default();
+    while !body.is_empty() {
+        let (line, rest) = body
+            .split_once('\n')
+            .ok_or("incomplete query shard entry")?;
+        body = rest;
+        if let Some(row) = line.strip_prefix("P\t") {
+            if row
+                .split_once('\t')
+                .is_some_and(|(package, _)| package == name)
+            {
+                writeln!(matches.policy_rows, "{row}")?;
+            }
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let [
+            Some("R"),
+            Some(package),
+            Some(record_arch),
+            Some(version),
+            Some(priority),
+            Some(suite),
+            Some(offset),
+            Some(length),
+            None,
+        ] = std::array::from_fn(|_| fields.next())
+        else {
+            return Err("invalid candidate in query shard".into());
+        };
+        let length: usize = length.parse()?;
+        let paragraph = if offset == "-" {
+            let (paragraph, rest) = body
+                .split_at_checked(length)
+                .ok_or("invalid inline paragraph")?;
+            body = rest;
+            Paragraph::Inline(paragraph)
+        } else {
+            Paragraph::Bundle {
+                offset: offset.parse()?,
+                length,
+            }
+        };
+        if package != name || !arch_matches(native, arch, record_arch) {
+            continue;
+        }
+        let priority = priority.parse()?;
+        if matches.candidate.as_ref().is_none_or(|current| {
+            compare(priority, version, current.priority, current.version).is_gt()
+        }) {
+            matches.candidate = Some(Located {
+                arch: record_arch,
+                version,
+                priority,
+                suite,
+                paragraph,
+            });
+        }
+    }
+    Ok(matches)
+}
+
+fn indexed_available(
+    cache: &Path,
+    name: &str,
+    native: &str,
+    arch: Option<&str>,
+    policy: &Policy,
+) -> Result<Option<(String, String)>> {
+    let identity = Identity::read(cache, native, policy)?;
+    let shard = indexed_shard(cache, native, policy, &identity, name)?;
+    let selected = shard_matches(&shard, name, native, arch)?
+        .candidate
+        .map(|entry| -> Result<_> {
+            let text = match entry.paragraph {
+                Paragraph::Inline(text) => text.to_owned(),
+                Paragraph::Bundle { offset, length } => {
+                    let bundle = repo::open_bundle(cache)?;
+                    let size = bundle.metadata()?.len();
+                    if length > 8 * 1024 * 1024
+                        || offset
+                            .checked_add(length as u64)
+                            .is_none_or(|end| end > size)
+                    {
+                        return Err("invalid package paragraph location".into());
+                    }
+                    let mut bytes = vec![0; length];
+                    bundle.read_exact_at(&mut bytes, offset)?;
+                    String::from_utf8(bytes)?
+                }
+            };
+            let record = records(&text).next().ok_or("missing indexed paragraph")?;
+            if field(&record, "Package")? != name
+                || field(&record, "Architecture")? != entry.arch
+                || field(&record, "Version")? != entry.version
+            {
+                return Err("indexed paragraph does not match its candidate".into());
+            }
+            Ok((text, entry.suite.to_owned()))
+        })
+        .transpose()?;
+    identity.check(cache)?;
+    Ok(selected)
+}
+
+fn available(
+    cache: &Path,
+    name: &str,
+    native: &str,
+    arch: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    let policy = Policy::load()?;
+    if let Ok(result) = indexed_available(cache, name, native, arch, &policy) {
+        return Ok(result);
+    }
+    let watermark = crate::trust::Watermark::load(cache)?;
+    let work = Scratch::new(&std::env::temp_dir())?;
+    let mut selected: Option<(i32, String, String, String)> = None;
+    repo::visit_indexes(
+        cache,
+        &work.path,
+        native,
+        &watermark,
+        &mut |text, source| {
+            policy.prepare(text, Some(&source.origin))?;
+            for paragraph in crate::control::named_paragraphs(text, name) {
+                let Some(record) = records(paragraph).next() else {
+                    continue;
+                };
+                if !arch_matches(native, arch, field(&record, "Architecture")?) {
+                    continue;
+                }
+                let version = field(&record, "Version")?;
+                let priority = policy.priority(&record, Some(&source.origin), native)?;
+                if priority > 0
+                    && selected
+                        .as_ref()
+                        .is_none_or(|(current_priority, current_version, _, _)| {
+                            compare(priority, version, *current_priority, current_version).is_gt()
+                        })
+                {
+                    selected = Some((
+                        priority,
+                        version.to_owned(),
+                        paragraph.to_owned(),
+                        source.suite.to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(selected.map(|(_, _, paragraph, suite)| (paragraph, suite)))
 }
 
 pub fn search(cache: &Path, needle: &str) -> Result<()> {
@@ -234,12 +477,6 @@ fn show_fields(record: &crate::control::Record<'_>) -> Vec<(&'static str, String
         .collect()
 }
 
-struct Shown {
-    priority: i32,
-    version: String,
-    fields: Vec<(&'static str, String)>,
-}
-
 fn print_fields(fields: &[(&'static str, String)]) -> Result<()> {
     for (field, value) in fields {
         outln!("{field}: {value}")?;
@@ -260,48 +497,16 @@ pub fn show(cache: &Path, target: &str) -> Result<()> {
             return print_fields(&show_fields(&record));
         }
     }
-    let policy = Policy::load()?;
-    let watermark = crate::trust::Watermark::load(cache)?;
-    let work = Scratch::new(&std::env::temp_dir())?;
-    let mut selected: Option<Shown> = None;
-    repo::visit_indexes(
-        cache,
-        &work.path,
-        &native,
-        &watermark,
-        &mut |text, source| {
-            policy.prepare(text, Some(&source.origin))?;
-            for record in crate::control::records_named(text, name) {
-                let record_arch = field(&record, "Architecture")?;
-                if !relevant(record_arch) {
-                    continue;
-                }
-                let version = field(&record, "Version")?;
-                let priority = policy.priority(&record, Some(&source.origin), &native)?;
-                if priority <= 0 {
-                    continue;
-                }
-                let better = selected.as_ref().is_none_or(|current| {
-                    compare(priority, version, current.priority, &current.version).is_gt()
-                });
-                if better {
-                    selected = Some(Shown {
-                        priority,
-                        version: version.to_owned(),
-                        fields: show_fields(&record),
-                    });
-                }
-            }
-            Ok(())
-        },
-    )?;
-    let Some(shown) = selected else {
+    let Some((paragraph, _)) = available(cache, name, &native, requested_arch)? else {
         return Err(format!(
             "{target} is neither installed nor available in the supported repository indexes"
         )
         .into());
     };
-    print_fields(&shown.fields)
+    let record = records(&paragraph)
+        .next()
+        .ok_or("missing package paragraph")?;
+    print_fields(&show_fields(&record))
 }
 
 pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
@@ -309,7 +514,14 @@ pub fn package_policy(cache: &Path, target: &str) -> Result<()> {
     let native = repo::native_arch()?;
     let status = fs::read_to_string(Path::new("/").join(STATUS_PATH))?;
     let policy = Policy::load()?;
-    let body = load(cache, &native, &policy)?;
+    let indexed = || -> Result<String> {
+        let identity = Identity::read(cache, &native, &policy)?;
+        let shard = indexed_shard(cache, &native, &policy, &identity, name)?;
+        let matched = shard_matches(&shard, name, &native, requested_arch)?;
+        identity.check(cache)?;
+        Ok(matched.policy_rows)
+    };
+    let body = indexed().or_else(|_| load(cache, &native, &policy))?;
     let relevant = |arch: &str| arch_matches(&native, requested_arch, arch);
     outln!("{target}")?;
     for record in crate::control::records_named(&status, name) {
@@ -399,65 +611,19 @@ pub fn depends(cache: &Path, target: &str) -> Result<()> {
         print_relationships(&relationships(&record))?;
         return Ok(());
     }
-    let policy = Policy::load()?;
-    let watermark = crate::trust::Watermark::load(cache)?;
-    let work = Scratch::new(&std::env::temp_dir())?;
-    struct Candidate {
-        priority: i32,
-        version: String,
-        arch: String,
-        suite: String,
-        relationships: Vec<(&'static str, String)>,
-    }
-    let mut selected: Option<Candidate> = None;
-    repo::visit_indexes(
-        cache,
-        &work.path,
-        &native,
-        &watermark,
-        &mut |text, source| {
-            policy.prepare(text, Some(&source.origin))?;
-            for record in crate::control::records_named(text, name) {
-                let record_arch = field(&record, "Architecture")?;
-                if !arch_matches(&native, arch, record_arch) {
-                    continue;
-                }
-                let version = field(&record, "Version")?;
-                let priority = policy.priority(&record, Some(&source.origin), &native)?;
-                if priority <= 0 {
-                    continue;
-                }
-                let better = selected.as_ref().is_none_or(|current| {
-                    compare(priority, version, current.priority, &current.version).is_gt()
-                });
-                if !better {
-                    continue;
-                }
-                selected = Some(Candidate {
-                    priority,
-                    version: version.to_owned(),
-                    arch: record_arch.to_owned(),
-                    suite: source.suite.to_string(),
-                    relationships: relationships(&record),
-                });
-            }
-            Ok(())
-        },
-    )?;
-    let Some(candidate) = selected else {
+    let Some((paragraph, suite)) = available(cache, name, &native, arch)? else {
         return Err(format!(
             "{target} is neither installed nor available in the supported repository indexes"
         )
         .into());
     };
-    outln!(
-        "{name}:{}={} [{}]",
-        candidate.arch,
-        candidate.version,
-        candidate.suite
-    )?;
-    print_relationships(&candidate.relationships)?;
-    Ok(())
+    let record = records(&paragraph)
+        .next()
+        .ok_or("missing package paragraph")?;
+    let record_arch = field(&record, "Architecture")?;
+    let version = field(&record, "Version")?;
+    outln!("{name}:{record_arch}={version} [{suite}]")?;
+    print_relationships(&relationships(&record))
 }
 
 struct Upgrade<'a> {
@@ -621,6 +787,45 @@ pub fn upgradable(cache: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_keeps_exact_names_architectures_and_order_for_tied_candidates() -> Result<()> {
+        let inline = "Package: jq\nArchitecture: all\nVersion: 2\nDescription: résumé\n continued";
+        let body = format!(
+            "R\tjq-extra\tamd64\t9\t990\tother\t10\t10\n\
+             R\tjq\ti386\t9\t990\tother\t10\t10\n\
+             R\tjq\tamd64\t3\t100\tlow\t10\t10\n\
+             R\tjq\tall\t2\t500\tfirst\t-\t{}\n{inline}\
+             R\tjq\tamd64\t2\t500\tsecond\t10\t10\n\
+             P\tjq-extra\tamd64\t9\tother\t990\trepo\tjq-extra\t-\ttext\n\
+             P\tjq\tall\t2\tfirst\t500\trepo\tjq\t-\ttext\n",
+            inline.len(),
+        );
+        let result = shard_matches(&body, "jq", "amd64", Some("amd64"))?;
+        let candidate = result.candidate.ok_or("missing candidate")?;
+        assert_eq!(candidate.suite, "first");
+        assert!(matches!(candidate.paragraph, Paragraph::Inline(text) if text == inline));
+        assert_eq!(
+            rows(&result.policy_rows)
+                .map(|row| row.name)
+                .collect::<Vec<_>>(),
+            ["jq"]
+        );
+        assert_eq!(
+            shard_matches(&body, "jq", "amd64", Some("i386"))?
+                .candidate
+                .unwrap()
+                .arch,
+            "i386"
+        );
+        assert!(
+            shard_matches(&body, "jq", "amd64", Some("arm64"))?
+                .candidate
+                .is_none()
+        );
+        assert!(shard_matches("R\tjq\tall\t2\t500\tfirst\t-\t2\n你", "jq", "amd64", None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn scans_only_installed_packages_and_reports_holds() -> Result<()> {

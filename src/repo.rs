@@ -94,6 +94,7 @@ pub struct IndexSource<'a> {
     pub suite: &'a Arc<str>,
     pub mirror: &'a Arc<str>,
     pub origin: ReleaseOrigin<'a>,
+    pub bundle_offset: Option<u64>,
 }
 
 fn timestamp(date: &str) -> Result<u64> {
@@ -581,6 +582,7 @@ fn exact_copy(input: &mut impl Read, destination: &Path, size: u64) -> Result<()
 
 type IndexVisitor<'a> = dyn FnMut(&str, &IndexSource<'_>) -> Result<()> + 'a;
 
+#[derive(Clone, Copy)]
 pub struct ScanValidity {
     pub latest_release: u64,
     pub valid_until: u64,
@@ -600,7 +602,7 @@ fn unavailable(error: impl std::fmt::Display) -> String {
     format!("cannot read repository indexes; run fuc update: {error}")
 }
 
-fn open_bundle(cache: &Path) -> Result<File> {
+pub fn open_bundle(cache: &Path) -> Result<File> {
     trust::verify_cache(cache)?;
     let path = cache.join(INDEX_BUNDLE);
     let Some(file) = trust::open_private(&path, BUNDLE_MAX).map_err(unavailable)? else {
@@ -703,24 +705,47 @@ fn read_bundle(
                 std::thread::scope(|scope| -> Result<()> {
                     let mut jobs = Vec::new();
                     for (number, (component, index)) in indexes.iter().enumerate() {
-                        let path = work.join(format!("verified-Packages-{number}"));
-                        exact_copy(&mut bundle, &path, index.size)?;
-                        let job = scope.spawn(move || {
-                            (|| {
-                                index.verify(&path)?;
-                                unpack(&path, index)
-                            })()
-                            .map_err(|error| error.to_string())
-                        });
-                        jobs.push((component, job));
+                        let (offset, job) = if INDEX_COMPRESSION
+                            .iter()
+                            .any(|extension| index.path.ends_with(extension))
+                        {
+                            let path = work.join(format!("verified-Packages-{number}"));
+                            exact_copy(&mut bundle, &path, index.size)?;
+                            (
+                                None,
+                                scope.spawn(move || {
+                                    index
+                                        .verify(&path)
+                                        .and_then(|()| unpack(&path, index))
+                                        .map_err(|error| error.to_string())
+                                }),
+                            )
+                        } else {
+                            let offset = bundle.stream_position()?;
+                            let mut bytes = vec![0; usize::try_from(index.size)?];
+                            bundle.read_exact(&mut bytes)?;
+                            (
+                                Some(offset),
+                                scope.spawn(move || {
+                                    let digest =
+                                        sha256_bytes(&bytes).map_err(|error| error.to_string())?;
+                                    if digest != index.hash {
+                                        return Err(format!("SHA-256 mismatch for {}", index.path));
+                                    }
+                                    String::from_utf8(bytes).map_err(|error| error.to_string())
+                                }),
+                            )
+                        };
+                        jobs.push((component, offset, job));
                     }
-                    for (component, job) in jobs {
+                    for (component, bundle_offset, job) in jobs {
                         let text = job.join().map_err(|_| "repository index worker failed")??;
                         visit(
                             &text,
                             &IndexSource {
                                 suite: &suite,
                                 mirror: &mirror,
+                                bundle_offset,
                                 origin: ReleaseOrigin {
                                     host: source.host(),
                                     suite: &release.suite,

@@ -1,6 +1,6 @@
 //! Advisory data rebuilt from authenticated indexes for queries and previews.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -47,7 +47,7 @@ pub struct Spec {
 }
 
 impl Spec {
-    pub fn read(&self, cache: &Path, identity: &Identity<'_>) -> Result<(String, Vec<u8>)> {
+    pub fn open(&self, cache: &Path) -> Result<File> {
         let path = cache.join(self.file);
         let file = trust::open_private(&path, self.limit)?.ok_or("derived cache is missing")?;
         let uid: u32 = capture(command("id").arg("-u"))?.trim().parse()?;
@@ -55,6 +55,11 @@ impl Spec {
         if owner != uid && owner != 0 {
             return Err("derived cache has an unsupported owner".into());
         }
+        Ok(file)
+    }
+
+    pub fn read(&self, cache: &Path, identity: &Identity<'_>) -> Result<(String, Vec<u8>)> {
+        let file = self.open(cache)?;
         let mut contents = Vec::new();
         file.take(self.limit + 1).read_to_end(&mut contents)?;
         if contents.len() as u64 > self.limit {
@@ -76,6 +81,14 @@ impl Spec {
         let header = parts.next().ok_or("missing derived cache header")?;
         let checksum = parts.next().ok_or("missing derived cache checksum")?;
         let body = parts.next().ok_or("missing derived cache body")?;
+        let digest = self.check_header(header, identity, now)?;
+        if sha256_chunks(&[header, b"\n", body])?.as_bytes() != checksum {
+            return Err("derived cache checksum mismatch".into());
+        }
+        Ok((digest, contents.len() - body.len()))
+    }
+
+    pub fn check_header(&self, header: &[u8], identity: &Identity<'_>, now: u64) -> Result<String> {
         let mut fields = std::str::from_utf8(header)?.split('\t');
         if fields.next() != Some(self.format)
             || fields.next() != Some(identity.native)
@@ -96,10 +109,19 @@ impl Spec {
         if fields.next().is_some() || latest > now.saturating_add(10) || now > expiry {
             return Err("derived cache is outside its repository validity window".into());
         }
-        if sha256_chunks(&[header, b"\n", body])?.as_bytes() != checksum {
-            return Err("derived cache checksum mismatch".into());
-        }
-        Ok((digest, contents.len() - body.len()))
+        Ok(digest)
+    }
+
+    pub fn header(&self, identity: &Identity<'_>, bundle: &str, validity: &ScanValidity) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{bundle}\t{}\t{}",
+            self.format,
+            identity.native,
+            identity.generation,
+            identity.configuration,
+            validity.latest_release,
+            validity.valid_until
+        )
     }
 
     pub fn write(
@@ -110,19 +132,19 @@ impl Spec {
         validity: ScanValidity,
         body: &[u8],
     ) -> Result<()> {
-        let header = format!(
-            "{}\t{}\t{}\t{}\t{bundle}\t{}\t{}\n",
-            self.format,
-            identity.native,
-            identity.generation,
-            identity.configuration,
-            validity.latest_release,
-            validity.valid_until
-        );
+        let header = self.header(identity, bundle, &validity) + "\n";
         if (header.len() + 65 + body.len()) as u64 > self.limit {
             return Err("generated cache exceeds the size limit".into());
         }
         let checksum = sha256_chunks(&[header.as_bytes(), body])?;
+        self.publish(cache, |file| {
+            writeln!(file, "{header}{checksum}")?;
+            file.write_all(body)?;
+            Ok(())
+        })
+    }
+
+    pub fn publish(&self, cache: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
         let scratch = Scratch::new(cache)?;
         let staged = scratch.path.join(self.file);
         let mut file = OpenOptions::new()
@@ -130,8 +152,7 @@ impl Spec {
             .create_new(true)
             .mode(0o644)
             .open(&staged)?;
-        writeln!(file, "{header}{checksum}")?;
-        file.write_all(body)?;
+        write(&mut file)?;
         file.sync_all()?;
         fs::rename(staged, cache.join(self.file))?;
         Ok(())
