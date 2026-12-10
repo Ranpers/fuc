@@ -143,6 +143,27 @@ struct Dependency {
     providers: Vec<PackageId>,
 }
 
+impl Dependency {
+    fn same_recommendation(&self, old: &Self) -> bool {
+        if self.expression == old.expression {
+            return true;
+        }
+        // Compare alternatives by target. A changed version bound can still
+        // be an existing recommendation the user did not install.
+        fn targets(expression: &str) -> impl Iterator<Item = &str> + Clone {
+            expression
+                .split('|')
+                .map(|alternative| alternative.split('(').next().unwrap_or_default().trim())
+        }
+        let current = targets(&self.expression);
+        let mut previous = targets(&old.expression);
+        current
+            .clone()
+            .all(|target| previous.clone().any(|old| target == old))
+            && previous.all(|old| current.clone().any(|target| target == old))
+    }
+}
+
 struct Rules {
     requires: Vec<Dependency>,
     recommends: Vec<Dependency>,
@@ -150,9 +171,19 @@ struct Rules {
     replaces: HashSet<PackageId>,
 }
 
+pub struct Stage {
+    pub unpack: Vec<Vec<PackageId>>,
+}
+
+impl Stage {
+    pub fn packages(&self) -> impl Iterator<Item = &PackageId> {
+        self.unpack.iter().flatten()
+    }
+}
+
 pub struct Plan {
     pub targets: Vec<PackageId>,
-    pub stages: Vec<Vec<PackageId>>,
+    pub stages: Vec<Stage>,
     pub reasons: HashMap<PackageId, String>,
     pub attempts: usize,
     pub removals: Vec<PackageId>,
@@ -311,7 +342,7 @@ impl std::fmt::Display for Blocker {
 
 #[derive(Default)]
 struct Schedule {
-    stages: Vec<Vec<PackageId>>,
+    stages: Vec<Stage>,
     remove_after: usize,
 }
 
@@ -748,7 +779,26 @@ impl Solver {
 
     fn ensure_rules(&mut self, id: PackageId) -> Result<()> {
         if !self.rules.contains_key(&id) {
-            let rules = self.compile_rules(id)?;
+            let mut rules = self.compile_rules(id)?;
+            if !rules.recommends.is_empty()
+                && let Some(installed) = self.slots[self.packages[id].slot].installed
+                && installed != id
+            {
+                self.ensure_rules(installed)?;
+                let previous = &self.rules[&installed].recommends;
+                rules.recommends.retain(|group| {
+                    let mut existing = previous
+                        .iter()
+                        .filter(|old| group.same_recommendation(old))
+                        .peekable();
+                    existing.peek().is_none()
+                        || existing.any(|old| {
+                            old.providers.iter().any(|&provider| {
+                                self.slots[self.packages[provider].slot].installed == Some(provider)
+                            })
+                        })
+                });
+            }
             self.rules.insert(id, rules);
         }
         Ok(())
@@ -878,12 +928,19 @@ impl Solver {
                     recommend: None,
                 }));
             }
-            // Recommendations apply to packages this transaction installs or
-            // upgrades, and may be skipped when they cannot be satisfied.
-            if !self.install_recommends || self.slots[slot].installed == Some(id) {
+        }
+        if !self.install_recommends {
+            return Ok(None);
+        }
+        // Resolve required relationships before looking for optional packages.
+        for &slot in &selection.active {
+            let Some(id) = selection.selected[slot] else {
+                continue;
+            };
+            if self.slots[slot].installed == Some(id) {
                 continue;
             }
-            for (index, group) in rules.recommends.iter().enumerate() {
+            for (index, group) in self.rules[&id].recommends.iter().enumerate() {
                 if group
                     .providers
                     .iter()
@@ -1726,13 +1783,33 @@ impl Solver {
             }
         };
         let mut schedule = Schedule::default();
+        let mut unpack_batches = vec![0; changes.len()];
+        let mut batch_number = 0;
         for mut stage in combined {
             if let Some(marker) = stage.iter().position(|&id| id == REMOVAL_BATCH) {
                 stage.remove(marker);
                 schedule.remove_after = schedule.stages.len();
             }
             if !stage.is_empty() {
-                schedule.stages.push(stage);
+                let mut unpack = Vec::new();
+                let mut batch = Vec::new();
+                batch_number += 1;
+                for id in stage {
+                    let node = positions[&id];
+                    // A dry run still sees the old versions of the other
+                    // archives in its invocation. Apply those first.
+                    if edges[node]
+                        .iter()
+                        .any(|edge| edge.ordered && unpack_batches[edge.dependency] == batch_number)
+                    {
+                        unpack.push(std::mem::take(&mut batch));
+                        batch_number += 1;
+                    }
+                    unpack_batches[node] = batch_number;
+                    batch.push(id);
+                }
+                unpack.push(batch);
+                schedule.stages.push(Stage { unpack });
             }
         }
         Ok(Outcome::Planned(schedule))
@@ -1777,11 +1854,45 @@ fn visit(node: usize, graph: &[Vec<usize>], visited: &mut [bool], order: &mut Ve
     order.push(node);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnpackVisit {
+    Pending,
+    Visiting,
+    Ordered,
+}
+
+fn order_unpack(
+    node: usize,
+    edges: &[Vec<Edge>],
+    component_of: &[usize],
+    visited: &mut [UnpackVisit],
+    order: &mut Vec<usize>,
+) -> std::result::Result<(), (usize, usize)> {
+    if visited[node] == UnpackVisit::Ordered {
+        return Ok(());
+    }
+    visited[node] = UnpackVisit::Visiting;
+    for edge in &edges[node] {
+        let dependency = edge.dependency;
+        if !edge.ordered || component_of[node] != component_of[dependency] {
+            continue;
+        }
+        if visited[dependency] == UnpackVisit::Visiting {
+            return Err((node, dependency));
+        }
+        order_unpack(dependency, edges, component_of, visited, order)?;
+    }
+    visited[node] = UnpackVisit::Ordered;
+    order.push(node);
+    Ok(())
+}
+
 fn schedule_stages(
     changes: &[PackageId],
     edges: &[Vec<Edge>],
 ) -> std::result::Result<Vec<Vec<PackageId>>, (PackageId, PackageId)> {
-    // Condense ordinary dependency cycles so dpkg can configure them together.
+    // dpkg unpacks a batch in argument order, then configures the packages together.
+    // Configuration barriers split batches, and unpack constraints order the archives inside them.
     let graph: Vec<Vec<_>> = edges
         .iter()
         .map(|row| row.iter().map(|edge| edge.dependency).collect())
@@ -1813,13 +1924,15 @@ fn schedule_stages(
     }
     let mut stages: Vec<Vec<_>> = Vec::new();
     let mut levels = vec![0; components.len()];
+    let mut unpack_visits = vec![UnpackVisit::Pending; graph.len()];
+    let mut unpack_order = Vec::new();
     for (index, component) in components.iter().enumerate().rev() {
         let mut level = 0;
         for &node in component {
             for &edge in &edges[node] {
                 let dependency = component_of[edge.dependency];
                 if index == dependency {
-                    if edge.ordered {
+                    if edge.needs_configuration {
                         return Err((changes[node], changes[edge.dependency]));
                     }
                 } else {
@@ -1831,7 +1944,18 @@ fn schedule_stages(
         if stages.len() <= level {
             stages.resize_with(level + 1, Vec::new);
         }
-        stages[level].extend(component.iter().map(|&node| changes[node]));
+        unpack_order.clear();
+        for &node in component {
+            order_unpack(
+                node,
+                edges,
+                &component_of,
+                &mut unpack_visits,
+                &mut unpack_order,
+            )
+            .map_err(|(package, dependency)| (changes[package], changes[dependency]))?;
+        }
+        stages[level].extend(unpack_order.iter().map(|&node| changes[node]));
     }
     Ok(stages)
 }
@@ -1918,7 +2042,7 @@ mod tests {
             .iter()
             .map(|stage| {
                 stage
-                    .iter()
+                    .packages()
                     .map(|&id| solver.packages[id].label())
                     .collect()
             })
@@ -1975,7 +2099,7 @@ mod tests {
         let archives: Vec<_> = plan
             .stages
             .iter()
-            .flatten()
+            .flat_map(Stage::packages)
             .filter_map(|&id| {
                 let package = &solver.packages[id];
                 package.archive.as_ref().map(|_| package.name.as_ref())
@@ -2105,6 +2229,34 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_add_new_recommendations_and_keep_previously_satisfied_ones() -> Result<()> {
+        let status = installed(
+            "aa-app",
+            "Recommends: bb-fallback | bb-omitted (>= 1), bb-omitted-also, cc-kept (>= 1)",
+        ) + &installed("cc-kept", "");
+        let index = available(
+            "aa-app",
+            "2",
+            "Recommends: bb-omitted (>= 2) | bb-fallback, bb-omitted-also, cc-kept (>= 2), dd-new",
+        ) + &available("bb-fallback", "1", "")
+            + &available("bb-omitted", "2", "")
+            + &available("bb-omitted-also", "1", "")
+            + &available("cc-kept", "2", "")
+            + &available("dd-new", "1", "");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.upgrade(&["aa-app"])?;
+        let changes: BTreeSet<_> = names(&solver, &plan).into_iter().flatten().collect();
+        assert_eq!(
+            changes,
+            BTreeSet::from(
+                ["aa-app:amd64=2", "cc-kept:amd64=2", "dd-new:amd64=1"].map(str::to_owned)
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn picks_a_satisfiable_recommendation_alternative() -> Result<()> {
         let mut solver = Solver::new("amd64", "")?;
         let index = available("aa-app", "1", "Recommends: aa-broken | aa-fine")
@@ -2131,7 +2283,7 @@ mod tests {
         let archives: Vec<_> = plan
             .stages
             .iter()
-            .flatten()
+            .flat_map(Stage::packages)
             .filter_map(|&id| {
                 let package = &solver.packages[id];
                 package.archive.as_ref().map(|_| package.name.as_ref())
@@ -2570,7 +2722,7 @@ mod tests {
                     match solver.solve("aa-app") {
                         Ok(plan) => {
                             assert!(feasible && plan.removals.is_empty());
-                            assert!(plan.stages.iter().flatten().any(|&id| {
+                            assert!(plan.stages.iter().flat_map(Stage::packages).any(|&id| {
                                 match solver.packages[id].name.as_ref() {
                                     "bb-first" => first >= 2 && blocked & 1 == 0,
                                     "cc-second" => second >= 2 && blocked & 2 == 0,
@@ -2635,6 +2787,54 @@ mod tests {
             names(&solver, &plan),
             [["aa-library:amd64=2", "aa-app:amd64=1"]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn full_upgrade_unpacks_the_broken_package_first_and_configures_the_pair_together() -> Result<()>
+    {
+        let status =
+            installed("zz-client", "Depends: aa-common (= 1)") + &installed_all("aa-common", "");
+        let index = available("zz-client", "2", "Depends: aa-common (= 2)")
+            + &available_all("aa-common", "2", "Breaks: zz-client (<< 2)");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let plan = solver.full_upgrade(
+            &RemovalPolicy::without_kernels(&HashSet::new(), &HashSet::new(), "amd64"),
+            true,
+        )?;
+        assert!(plan.removals.is_empty());
+        assert!(plan.kept_back.is_empty());
+        assert_eq!(
+            names(&solver, &plan),
+            [["zz-client:amd64=2", "aa-common:all=2"]]
+        );
+        let unpacked: Vec<Vec<_>> = plan.stages[0]
+            .unpack
+            .iter()
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|&id| solver.packages[id].label())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(unpacked, [["zz-client:amd64=2"], ["aa-common:all=2"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_cycle_in_unpack_order() -> Result<()> {
+        let status = installed("aa-app", "") + &installed("bb-app", "");
+        let index = available("aa-app", "2", "Breaks: bb-app (<< 2)")
+            + &available("bb-app", "2", "Breaks: aa-app (<< 2)");
+        let mut solver = Solver::new("amd64", &status)?;
+        solver.add_index(&index, "trixie", MIRROR)?;
+        let error = solver
+            .upgrade(&["aa-app", "bb-app"])
+            .err()
+            .expect("cyclic unpack order");
+        assert!(error.to_string().contains("no supported dpkg ordering"));
         Ok(())
     }
 

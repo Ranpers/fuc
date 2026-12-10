@@ -351,28 +351,33 @@ pub fn render(
     }
     for (step, stage) in plan.stages.iter().enumerate() {
         writeln!(&mut document, "stage\t{}", step + 1)?;
-        for &id in stage {
-            let package = &solver.packages[id];
-            let archive = package
-                .archive
-                .as_ref()
-                .ok_or("planned package lacks a download archive")?;
-            writeln!(
-                &mut document,
-                "{}\t{}\t{}\t{}\t{}",
-                solver.installed_version(id).map_or_else(
-                    || "install".to_owned(),
-                    |version| match version_cmp(&package.version, version) {
-                        std::cmp::Ordering::Equal => format!("reinstall={version}"),
-                        std::cmp::Ordering::Greater => format!("upgrade-from={version}"),
-                        std::cmp::Ordering::Less => format!("downgrade-from={version}"),
-                    }
-                ),
-                package.label(),
-                archive.sha256(),
-                archive.url(),
-                plan.reasons[&id]
-            )?;
+        for (batch_index, batch) in stage.unpack.iter().enumerate() {
+            if stage.unpack.len() > 1 {
+                writeln!(&mut document, "unpack\t{}", batch_index + 1)?;
+            }
+            for &id in batch {
+                let package = &solver.packages[id];
+                let archive = package
+                    .archive
+                    .as_ref()
+                    .ok_or("planned package lacks a download archive")?;
+                writeln!(
+                    &mut document,
+                    "{}\t{}\t{}\t{}\t{}",
+                    solver.installed_version(id).map_or_else(
+                        || "install".to_owned(),
+                        |version| match version_cmp(&package.version, version) {
+                            std::cmp::Ordering::Equal => format!("reinstall={version}"),
+                            std::cmp::Ordering::Greater => format!("upgrade-from={version}"),
+                            std::cmp::Ordering::Less => format!("downgrade-from={version}"),
+                        }
+                    ),
+                    package.label(),
+                    archive.sha256(),
+                    archive.url(),
+                    plan.reasons[&id]
+                )?;
+            }
         }
     }
     check_size(&document)?;

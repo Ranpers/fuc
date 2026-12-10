@@ -9,7 +9,7 @@ use crate::install::index_catalog;
 use crate::marks::Marks;
 use crate::plan_file::{self, Action, Journal, Operation, PlanFile};
 use crate::policy::Policy;
-use crate::solver::{Package, Solver};
+use crate::solver::{Package, Solver, Stage};
 use crate::system::dpkg;
 use crate::transaction::FrontendLock;
 use crate::{Result, Scratch, capture, repo, run as run_command, sha256_bytes};
@@ -589,13 +589,14 @@ fn status_digest(status: &str) -> Result<String> {
     sha256_bytes(records.join("\n\n").as_bytes())
 }
 
-fn repository_batches(solver: Solver, order: Vec<Vec<usize>>) -> Vec<Vec<Target>> {
+fn repository_batches(solver: Solver, order: Vec<Stage>) -> Vec<Vec<Target>> {
     let mut packages: Vec<_> = solver.packages.into_iter().map(Some).collect();
     order
         .into_iter()
-        .map(|ids| {
-            ids.into_iter()
-                .map(|id| {
+        .map(|stage| {
+            stage
+                .packages()
+                .map(|&id| {
                     let package = packages[id]
                         .take()
                         .expect("each package has one repair batch");

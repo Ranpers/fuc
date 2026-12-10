@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -11,7 +12,7 @@ use crate::marks::Marks;
 use crate::plan_file::{self, Action, Journal, Operation, PlanFile};
 use crate::policy::Policy;
 use crate::removal_policy::{Kernels, Policy as RemovalPolicy};
-use crate::solver::{Plan, Solver};
+use crate::solver::{Package, Plan, Solver, Stage};
 use crate::system::{automatic_marks, is_automatic, keep_entries, keep_policy};
 use crate::transaction::{FrontendLock, status_versions};
 use crate::{Result, Scratch, capture, command, repo, run, sha256_bytes, sha256_file};
@@ -35,7 +36,7 @@ struct Installation {
 
 fn stage_archives(solver: &Solver, plan: &Plan, work: &Path) -> Result<HashMap<usize, PathBuf>> {
     let mut files = HashMap::new();
-    for &id in plan.stages.iter().flatten() {
+    for &id in plan.stages.iter().flat_map(Stage::packages) {
         let package = &solver.packages[id];
         let directory = work.join(id.to_string());
         fs::create_dir(&directory)?;
@@ -54,6 +55,38 @@ fn stage_archives(solver: &Solver, plan: &Plan, work: &Path) -> Result<HashMap<u
         files.insert(id, file);
     }
     Ok(files)
+}
+
+fn dpkg_package(package: &Package) -> String {
+    if package.arch.as_ref() == "all" {
+        package.name.to_string()
+    } else {
+        format!("{}:{}", package.name, package.arch)
+    }
+}
+
+fn apply_dpkg(
+    action: &str,
+    options: &[&str],
+    targets: &[impl AsRef<OsStr>],
+    context: &str,
+) -> Result<()> {
+    run(command("dpkg")
+        .env("DPKG_FRONTEND_LOCKED", "1")
+        .args(["--no-act", "--log=/dev/null"])
+        .args(options)
+        .args([action, "--"])
+        .args(targets))
+    .map_err(|error| format!("dpkg rejected {context}: {error}"))?;
+    run(command("dpkg")
+        .env("DPKG_FRONTEND_LOCKED", "1")
+        .args(options)
+        .args([action, "--"])
+        .args(targets))
+    .map_err(|error| {
+        format!("dpkg stopped during {context}: {error}. Inspect dpkg status before retrying.")
+            .into()
+    })
 }
 
 fn execute_stages(
@@ -77,14 +110,7 @@ fn execute_stages(
             let packages: Vec<_> = plan
                 .removals
                 .iter()
-                .map(|&id| {
-                    let package = &solver.packages[id];
-                    if package.arch.as_ref() == "all" {
-                        package.name.to_string()
-                    } else {
-                        format!("{}:{}", package.name, package.arch)
-                    }
-                })
+                .map(|&id| dpkg_package(&solver.packages[id]))
                 .collect();
             run(command("dpkg")
                 .env("DPKG_FRONTEND_LOCKED", "1")
@@ -100,8 +126,7 @@ fn execute_stages(
         let Some(stage) = plan.stages.get(step) else {
             break;
         };
-        let paths: Vec<_> = stage.iter().map(|id| &files[id]).collect();
-        let downgrade = if stage.iter().any(|&id| {
+        let downgrade = if stage.packages().any(|&id| {
             solver
                 .installed_version(id)
                 .is_some_and(|version| version_cmp(&solver.packages[id].version, version).is_lt())
@@ -110,22 +135,31 @@ fn execute_stages(
         } else {
             "--refuse-downgrade"
         };
-        let mut preview = command("dpkg");
-        preview
-            .env("DPKG_FRONTEND_LOCKED", "1")
-            .args(["--no-act", "--log=/dev/null", downgrade, "--install", "--"])
-            .args(&paths);
-        run(&mut preview).map_err(|error| {
-            format!("dpkg rejected {operation_name} stage {}: {error}", step + 1)
-        })?;
         outln!("Applying stage {}/{}", step + 1, plan.stages.len())?;
         journal.event(&format!("stage\t{}\tstarted", step + 1))?;
-        let mut install = command("dpkg");
-        install
-            .env("DPKG_FRONTEND_LOCKED", "1")
-            .args([downgrade, "--install", "--"])
-            .args(&paths);
-        run(&mut install).map_err(|error| format!("dpkg stopped during {operation_name} stage {}: {error}. Inspect dpkg status before retrying.", step + 1))?;
+        let context = format!("{operation_name} stage {}", step + 1);
+        if let [batch] = stage.unpack.as_slice() {
+            let paths: Vec<_> = batch.iter().map(|id| &files[id]).collect();
+            apply_dpkg("--install", &[downgrade], &paths, &context)?;
+        } else {
+            for (index, batch) in stage.unpack.iter().enumerate() {
+                let paths: Vec<_> = batch.iter().map(|id| &files[id]).collect();
+                let unpack_context = format!("{context} unpack batch {}", index + 1);
+                journal.event(&format!("unpack\t{}\t{}\tstarted", step + 1, index + 1))?;
+                apply_dpkg("--unpack", &[downgrade], &paths, &unpack_context)?;
+                journal.event(&format!("unpack\t{}\t{}\tcompleted", step + 1, index + 1))?;
+            }
+            let packages: Vec<_> = stage
+                .packages()
+                .map(|&id| dpkg_package(&solver.packages[id]))
+                .collect();
+            apply_dpkg(
+                "--configure",
+                &[],
+                &packages,
+                &format!("{context} configuration"),
+            )?;
+        }
         journal.event(&format!("stage\t{}\tcompleted", step + 1))?;
     }
     let installed = status_versions(status, native)?;
@@ -139,7 +173,7 @@ fn execute_stages(
         };
         expected.remove(&(package.name.to_string(), arch.to_owned()));
     }
-    for &id in plan.stages.iter().flatten() {
+    for &id in plan.stages.iter().flat_map(Stage::packages) {
         let package = &solver.packages[id];
         let arch = if package.arch.as_ref() == "all" {
             native.as_str()
@@ -160,7 +194,7 @@ fn execute_stages(
     let dependencies = plan
         .stages
         .iter()
-        .flatten()
+        .flat_map(Stage::packages)
         .copied()
         .filter(|&id| !plan.targets.contains(&id) && solver.installed_version(id).is_none())
         .map(|id| &solver.packages[id]);
@@ -378,20 +412,25 @@ impl Installation {
         }
         for (step, stage) in plan.stages.iter().enumerate() {
             outln!("Stage {}", step + 1)?;
-            for &id in stage {
-                let package = &solver.packages[id];
-                let operation = solver.installed_version(id).map_or_else(
-                    || "Install".to_owned(),
-                    |version| match version_cmp(&package.version, version) {
-                        std::cmp::Ordering::Equal => "Reinstall".to_owned(),
-                        std::cmp::Ordering::Greater => format!("Upgrade from {version} to"),
-                        std::cmp::Ordering::Less => format!(
-                            "Downgrade from {version} to [pin priority {}]",
-                            package.priority
-                        ),
-                    },
-                );
-                outln!("  {operation} {} [{}]", package.label(), plan.reasons[&id])?;
+            for (batch_index, batch) in stage.unpack.iter().enumerate() {
+                if stage.unpack.len() > 1 {
+                    outln!("  Unpack batch {}", batch_index + 1)?;
+                }
+                for &id in batch {
+                    let package = &solver.packages[id];
+                    let operation = solver.installed_version(id).map_or_else(
+                        || "Install".to_owned(),
+                        |version| match version_cmp(&package.version, version) {
+                            std::cmp::Ordering::Equal => "Reinstall".to_owned(),
+                            std::cmp::Ordering::Greater => format!("Upgrade from {version} to"),
+                            std::cmp::Ordering::Less => format!(
+                                "Downgrade from {version} to [pin priority {}]",
+                                package.priority
+                            ),
+                        },
+                    );
+                    outln!("  {operation} {} [{}]", package.label(), plan.reasons[&id])?;
+                }
             }
         }
         if plan.stages.is_empty() && self.operation == Operation::Install {
